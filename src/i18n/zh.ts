@@ -122,6 +122,9 @@ export const zh: Record<string, string> = {
   'settings.edit': '编辑',
   'settings.delete': '删除',
   'settings.no-accounts': '尚未添加账号，仅可使用系统语音。',
+  'settings.recovered': '检测到配置文件 data.json 损坏，已从本地备份自动恢复（{n} 个语音账号）',
+  'settings.corrupted':
+    '检测到配置文件 data.json 已损坏且无本地备份，已回退默认配置（未覆盖原文件，可先检查磁盘备份）',
 
   // ===== 预生成队列设置 =====
   'settings.queue': '预生成队列',

@@ -7,9 +7,10 @@ import {
   registerAnnotationPostProcessor,
   wrapAllReadingViews,
 } from './core/annotation';
-import { IndexedDbAudioStorage } from './core/cache/indexeddb';
+import { IndexedDbAudioStorage, IndexedDbMetaStore } from './core/cache/indexeddb';
+import { PluginPersistence, type PluginDataIO } from './core/persistence';
 import { PointReadMode } from './core/point-read';
-import { PregenQueue, type QueuePersistData } from './core/pregen-queue';
+import { PregenQueue } from './core/pregen-queue';
 import { Player } from './core/player';
 import { getProvider } from './core/providers/registry';
 import {
@@ -26,17 +27,20 @@ import { PlayerPanelView, VIEW_TYPE_VOICE_ALOUD, type PlayerPanelHost } from './
 import { PregenQueueView, VIEW_TYPE_VOICE_ALOUD_QUEUE } from './ui/queue-view';
 import { VoiceAloudSettingTab } from './ui/settings-tab';
 
-/** data.json 顶层形态：设置字段 + 队列持久化（pregenQueue）。 */
-type PersistedData = VoiceAloudSettings & { pregenQueue?: QueuePersistData };
-
 export default class VoiceAloudPlugin extends Plugin {
-  override settings: VoiceAloudSettings = DEFAULT_SETTINGS;
+  override settings: VoiceAloudSettings = {
+    ...DEFAULT_SETTINGS,
+    accounts: [],
+    voiceByAccount: {},
+  };
   storage = new IndexedDbAudioStorage();
+  metaStore = new IndexedDbMetaStore();
   synth = new SynthService(this.storage);
   player!: Player;
   queue!: PregenQueue;
   pointRead!: PointReadMode;
   highlighter = new NoteHighlighter();
+  private persistence!: PluginPersistence;
   private unitIndex: UnitIndex | null = null;
   /** 用户编辑的音色清单（插件目录 azure-voices.json）；null = 没配置，回退内置逻辑。 */
   private voiceCatalog: VoiceOption[] | null = null;
@@ -45,17 +49,35 @@ export default class VoiceAloudPlugin extends Plugin {
   private activeFile: TFile | null = null;
   private panelHost!: PlayerPanelHost;
   private queueWasRunning = false;
+  private queueDirty = false;
   private wasPlaybackActive = false;
-  private persistQueueDebounced = debounce(
-    () => void this.saveData(this.buildPersistedData()),
-    800,
-    true,
-  );
+  private persistQueueDebounced = debounce(() => void this.flushQueue(), 800, true);
 
   override async onload(): Promise<void> {
-    const raw = (await this.loadData()) as PersistedData | null;
-    const { pregenQueue: queueData, ...settingsRaw } = raw ?? {};
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, settingsRaw);
+    const dir = this.manifest.dir?.replace(/\/+$/, '');
+    const dataPath = dir ? `${dir}/data.json` : null;
+    const adapter = this.app.vault.adapter;
+    const io: PluginDataIO = dataPath
+      ? {
+          exists: () => adapter.exists(dataPath),
+          readRaw: () => adapter.read(dataPath),
+          write: (data) => this.saveData(data),
+        }
+      : {
+          exists: async () => (await this.loadData()) != null,
+          readRaw: async () => JSON.stringify(await this.loadData()),
+          write: (data) => this.saveData(data),
+        };
+    this.persistence = new PluginPersistence(io, this.metaStore, this.app.vault.getName());
+    const loaded = await this.persistence.loadAll();
+    this.settings = loaded.settings;
+    if (loaded.status === 'recovered') {
+      console.warn('[voice-aloud] data.json 损坏，已从本地备份自动恢复：', loaded.error);
+      new Notice(t('settings.recovered', { n: loaded.recoveredAccounts }), 8000);
+    } else if (loaded.status === 'corrupted') {
+      console.error('[voice-aloud] data.json 解析失败且无可用备份：', loaded.error);
+      new Notice(t('settings.corrupted'), 10000);
+    }
     await this.loadVoiceCatalog();
 
     this.player = new Player({
@@ -92,10 +114,13 @@ export default class VoiceAloudPlugin extends Plugin {
       notify: (message) => {
         if (this.settings.queueNotify) new Notice(message);
       },
-      persist: () => this.persistQueueDebounced(),
+      persist: () => {
+        this.queueDirty = true;
+        this.persistQueueDebounced();
+      },
       newId: () => randomId('task'),
     });
-    this.queueWasRunning = this.queue.restore(queueData);
+    this.queueWasRunning = this.queue.restore(loaded.queue);
 
     this.panelHost = {
       settings: this.settings,
@@ -590,13 +615,7 @@ export default class VoiceAloudPlugin extends Plugin {
     const clicked = this.clickedHighlight;
     const explicit = clicked && clicked.unitIndex === i ? clicked.el : null;
     if (clicked && clicked.unitIndex !== i) this.clickedHighlight = null;
-    this.highlighter.setActive(
-      unit.id,
-      this.settings.followRead,
-      unit.occurrence,
-      ctx,
-      explicit,
-    );
+    this.highlighter.setActive(unit.id, this.settings.followRead, unit.occurrence, ctx, explicit);
   }
 
   /** 实机诊断：用当前账号合成一句，返回完整错误信息（含堆栈）。 */
@@ -635,12 +654,13 @@ export default class VoiceAloudPlugin extends Plugin {
     }
   }
 
-  private buildPersistedData(): PersistedData {
-    return { ...this.settings, pregenQueue: this.queue.persistData() };
+  async saveSettings(): Promise<void> {
+    await this.persistence.saveSettings(this.settings);
   }
 
-  async saveSettings(): Promise<void> {
-    await this.saveData(this.buildPersistedData());
+  private async flushQueue(): Promise<void> {
+    this.queueDirty = false;
+    await this.persistence.saveQueue(this.queue.persistData());
   }
 
   /**
@@ -663,9 +683,16 @@ export default class VoiceAloudPlugin extends Plugin {
   }
 
   override onunload(): void {
+    // 在 dispose() 清掉 runningFlag 之前快照队列，供下次启动按 autoResumeQueue 恢复
+    const queueSnapshot = this.queue.persistData();
+    const shouldFlushQueue = this.queueDirty || queueSnapshot.running;
     this.queue.dispose();
     this.persistQueueDebounced.cancel();
-    void this.saveData(this.buildPersistedData());
+    this.queueDirty = false;
+    // 只刷队列到 IndexedDB，绝不在此处写 data.json（避免关机/异常退出或配置损坏时覆盖主配置）
+    if (shouldFlushQueue && this.persistence) {
+      void this.persistence.saveQueue(queueSnapshot);
+    }
     this.player.dispose();
     this.pointRead.exit();
     this.storage.close();

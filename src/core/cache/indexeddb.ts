@@ -8,14 +8,47 @@ import {
 } from './storage';
 
 /**
- * IndexedDB 音频缓存（桌面/移动一致）。
- * v2：记录自带 notePath + 归属（账号/音色），按笔记×配置统计/清理/改名都是游标遍历。
- * 从 v1 升级时旧记录缺归属字段，直接清空重建（缓存可再生）。
+ * IndexedDB 音频缓存与运行时元数据（桌面/移动一致）。
+ * v2：audio 记录自带 notePath + 归属（账号/音色），按笔记×配置统计/清理/改名都是游标遍历。
+ *     从 v1 升级时旧记录缺归属字段，清空重建（缓存可再生）。
+ * v3：新增 meta 表存放预生成队列与账号配置影子备份（事务型 WAL，与 data.json 解耦，
+ *     防高频写盘或异常断电导致 data.json 损坏丢账号）；v2 → v3 升级保留既有 audio 缓存。
  */
 
 const DB_NAME = 'voice-aloud';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE = 'audio';
+const META_STORE = 'meta';
+
+/** 供 schema 升级单测复用的最小 IDBDatabase 契约。 */
+export interface SchemaUpgradeDb {
+  objectStoreNames: { contains(name: string): boolean };
+  deleteObjectStore(name: string): void;
+  createObjectStore(name: string, options?: IDBObjectStoreParameters): unknown;
+}
+
+/** IndexedDB 升级逻辑（纯函数，便于单测验证 v2→v3 不清空 audio 缓存）。 */
+export function upgradeVoiceAloudSchema(db: SchemaUpgradeDb, oldVersion: number): void {
+  // v1 记录没有 owner 字段，无法归类 → 清空重建；v2+ 必须保留既有音频缓存
+  if (oldVersion < 2) {
+    if (db.objectStoreNames.contains(STORE)) {
+      db.deleteObjectStore(STORE);
+    }
+    db.createObjectStore(STORE, { keyPath: 'key' });
+  } else if (!db.objectStoreNames.contains(STORE)) {
+    db.createObjectStore(STORE, { keyPath: 'key' });
+  }
+  if (!db.objectStoreNames.contains(META_STORE)) {
+    db.createObjectStore(META_STORE);
+  }
+}
+
+/** 运行时元数据键值存储抽象（预生成队列、设置影子备份等）。 */
+export interface MetaStore {
+  get<T>(key: string): Promise<T | null>;
+  set<T>(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<void>;
+}
 
 interface AudioRecord {
   key: string;
@@ -30,13 +63,8 @@ interface AudioRecord {
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      // v1 记录没有 owner 字段，无法归类 → 清空重建
-      if (db.objectStoreNames.contains(STORE)) {
-        db.deleteObjectStore(STORE);
-      }
-      db.createObjectStore(STORE, { keyPath: 'key' });
+    req.onupgradeneeded = (ev) => {
+      upgradeVoiceAloudSchema(req.result, ev.oldVersion);
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('indexedDB open failed'));
@@ -50,14 +78,15 @@ function wrap<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
-async function withStore<T>(
+async function withStoreName<T>(
+  storeName: string,
   mode: IDBTransactionMode,
   fn: (store: IDBObjectStore) => Promise<T> | T,
 ): Promise<T> {
   const db = await openDb();
   try {
-    const tx = db.transaction(STORE, mode);
-    const result = await fn(tx.objectStore(STORE));
+    const tx = db.transaction(storeName, mode);
+    const result = await fn(tx.objectStore(storeName));
     await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error('indexedDB transaction failed'));
@@ -66,6 +95,30 @@ async function withStore<T>(
     return result;
   } finally {
     db.close();
+  }
+}
+
+async function withStore<T>(
+  mode: IDBTransactionMode,
+  fn: (store: IDBObjectStore) => Promise<T> | T,
+): Promise<T> {
+  return withStoreName(STORE, mode, fn);
+}
+
+export class IndexedDbMetaStore implements MetaStore {
+  async get<T>(key: string): Promise<T | null> {
+    const value = await withStoreName(META_STORE, 'readonly', (store) =>
+      wrap(store.get(key) as IDBRequest<T | undefined>),
+    );
+    return value === undefined ? null : value;
+  }
+
+  async set<T>(key: string, value: T): Promise<void> {
+    await withStoreName(META_STORE, 'readwrite', (store) => wrap(store.put(value, key)));
+  }
+
+  async delete(key: string): Promise<void> {
+    await withStoreName(META_STORE, 'readwrite', (store) => wrap(store.delete(key)));
   }
 }
 

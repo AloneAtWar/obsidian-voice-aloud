@@ -12,6 +12,7 @@ import { t } from '../i18n';
 /** 账号新建/编辑弹窗：供应商选择 + 供应商相关字段 + 测试连接（音色在播放器面板上按次选择）。 */
 export class AccountModal extends Modal {
   private account: TtsAccountConfig;
+  private readonly isEditing: boolean;
 
   constructor(
     app: App,
@@ -19,6 +20,7 @@ export class AccountModal extends Modal {
     private onSave: (account: TtsAccountConfig) => void,
   ) {
     super(app);
+    this.isEditing = account !== null;
     // 账号配置是纯 JSON 数据，JSON 克隆零平台风险
     this.account = account
       ? (JSON.parse(JSON.stringify(account)) as TtsAccountConfig)
@@ -28,7 +30,7 @@ export class AccountModal extends Modal {
   override async onOpen(): Promise<void> {
     this.contentEl.empty();
     this.titleEl.setText(
-      this.account.name ? t('account.modal-title-edit') : t('account.modal-title-new'),
+      this.isEditing ? t('account.modal-title-edit') : t('account.modal-title-new'),
     );
     this.renderForm();
   }
@@ -43,10 +45,15 @@ export class AccountModal extends Modal {
         d.addOption(p.id, p.name);
       }
       d.setValue(this.account.providerId);
-      d.onChange((v) => {
-        this.account = newAccount(v, { name: this.account.name });
-        this.renderForm();
-      });
+      if (this.isEditing) {
+        // 编辑已有账号时锁定供应商：切换供应商会生成新 id，导致该账号既有音频缓存失配
+        d.setDisabled(true);
+      } else {
+        d.onChange((v) => {
+          this.account = newAccount(v, { name: this.account.name });
+          this.renderForm();
+        });
+      }
     });
 
     new Setting(body).setName(t('account.name')).addText((txt) =>

@@ -35,7 +35,7 @@ export interface QueueSnapshot {
   tasks: QueueTask[];
 }
 
-/** 持久化形态（data.json 的 pregenQueue 字段）。 */
+/** 持久化形态（存 IndexedDB meta 表；兼容读取旧版 data.json 的 pregenQueue 字段）。 */
 export interface QueuePersistData {
   version: 1;
   running: boolean;
