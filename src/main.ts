@@ -47,6 +47,7 @@ export default class VoiceAloudPlugin extends Plugin {
   /** 用户点击朗读的那一处 span（单元匹配时直接用它做高亮，避免上下文反推失准） */
   private clickedHighlight: { unitIndex: number; el: HTMLElement } | null = null;
   private activeFile: TFile | null = null;
+  private reloadGen = 0;
   private panelHost!: PlayerPanelHost;
   private queueWasRunning = false;
   private queueDirty = false;
@@ -145,7 +146,7 @@ export default class VoiceAloudPlugin extends Plugin {
         );
         this.player.notifyExternal();
         // 句子集随开关变化：重新解析 + 重渲染标注（播放中按当前句续播）
-        await this.reloadActive(this.activeFile);
+        await this.reloadActive(this.activeFile, { resumePlayback: true });
       },
       isReadTablesActive: () => this.settings.readTables,
       toggleReadTables: async () => {
@@ -155,7 +156,7 @@ export default class VoiceAloudPlugin extends Plugin {
           this.settings.readTables ? t('player.read-tables-on') : t('player.read-tables-off'),
         );
         this.player.notifyExternal();
-        await this.reloadActive(this.activeFile);
+        await this.reloadActive(this.activeFile, { resumePlayback: true });
       },
       accountOptions: () => [
         { id: '', label: t('player.system-voice') },
@@ -554,7 +555,13 @@ export default class VoiceAloudPlugin extends Plugin {
     }
   }
 
-  private async reloadActive(file: TFile | null): Promise<void> {
+  private async reloadActive(
+    file: TFile | null,
+    opts: { resumePlayback?: boolean } = {},
+  ): Promise<void> {
+    const gen = ++this.reloadGen;
+    const prevPath = this.activeFile?.path ?? null;
+    const sameFile = prevPath !== null && prevPath === (file?.path ?? null);
     this.activeFile = file;
     let md: string | null = null;
     if (file && file.extension === 'md') {
@@ -564,10 +571,6 @@ export default class VoiceAloudPlugin extends Plugin {
         md = null;
       }
     }
-    // 播放中刷新：按当前句 (id, occurrence) 在新句子集中续播（句子未变则无缝继续）
-    const cur = this.player.getState().playing ? this.player.currentUnit() : null;
-    const resumeId = cur?.id ?? null;
-    const resumeOcc = cur?.occurrence ?? 0;
     const units =
       md !== null
         ? await buildUnits(md, {
@@ -575,6 +578,15 @@ export default class VoiceAloudPlugin extends Plugin {
             tables: this.settings.readTables,
           })
         : [];
+    if (gen !== this.reloadGen) return;
+    // 仅在显式允许续播（如切换阅读代码/表格开关）、仍在同一笔记且确实正在播放（非暂停）时续播；
+    // 编辑当前文档、切换文档或暂停状态下绝不自动触发播放。
+    const cur =
+      opts.resumePlayback && sameFile && this.player.isPlaying()
+        ? this.player.currentUnit()
+        : null;
+    const resumeId = cur?.id ?? null;
+    const resumeOcc = cur?.occurrence ?? 0;
     this.unitIndex = new UnitIndex(units);
     // 句子集换了（换笔记 / 开关代码或表格）：点击处记录的单元下标已失效，清掉
     this.clickedHighlight = null;

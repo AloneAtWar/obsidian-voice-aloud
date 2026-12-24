@@ -619,7 +619,7 @@ export class PlayerPanelView extends ItemView {
       this.playBtn.addClass('is-spinning');
     } else {
       this.playBtn.removeClass('is-spinning');
-      setIcon(this.playBtn, s.paused ? 'play' : 'pause');
+      setIcon(this.playBtn, s.playing && !s.paused ? 'pause' : 'play');
     }
 
     // 副标题：句数 · 当前账号（· 音色）
