@@ -15,6 +15,8 @@ export interface PlayerPanelHost {
   togglePointRead(): Promise<void>;
   isFollowReadActive(): boolean;
   toggleFollowRead(): Promise<void>;
+  /** 点击当前句展示框：在正文中定位并滚动到该句所在位置。 */
+  locateCurrentSentence(): Promise<void>;
   /** 阅读代码：开启后朗读围栏代码块（一行一单元），关闭时跳过。 */
   isReadCodeActive(): boolean;
   toggleReadCode(): Promise<void>;
@@ -42,9 +44,8 @@ export interface PlayerPanelHost {
 }
 
 const RATES = [0.75, 0.8, 0.9, 1, 1.1, 1.2, 1.25, 1.5, 2, 2.5, 3];
-// 适合单排容纳播放器控件的布局宽度，单位为应用缩放前的 CSS 像素。
-const PLAYER_LAYOUT_WIDTH = 420;
-const MIN_PLAYER_HEIGHT_SCALE = 0.65;
+const COMPACT_HEIGHT_PX = 340;
+const TIGHT_HEIGHT_PX = 270;
 
 function formatTime(sec: number): string {
   if (!isFinite(sec) || sec < 0) return '0:00';
@@ -62,7 +63,9 @@ function formatTime(sec: number): string {
 export class PlayerPanelView extends ItemView {
   private headerTitleEl!: HTMLElement;
   private headerSubtitleEl!: HTMLElement;
+  private nowBoxEl!: HTMLButtonElement;
   private nowPlayingEl!: HTMLElement;
+  private nowLocateIconEl!: HTMLElement;
   private nowPlayingTextEl!: HTMLElement;
   private currentTimeEl!: HTMLElement;
   private durationEl!: HTMLElement;
@@ -154,15 +157,17 @@ export class PlayerPanelView extends ItemView {
     this.headerTitleEl.setText(t('player.display-name'));
     this.headerSubtitleEl = header.createDiv('va-player-subtitle');
 
-    // 当前句展示（点击定位正文）
-    const now = root.createDiv('va-player-now');
-    this.nowPlayingEl = now.createDiv('va-player-now-label');
-    this.nowPlayingTextEl = now.createDiv('va-player-now-text');
-    now.addEventListener('click', () => {
-      const u = this.player.currentUnit();
-      if (!u) return;
-      const el = document.querySelector(`.va-sent[data-va="${u.id}"]`);
-      if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    // 当前句展示（真 <button>：面板未聚焦时单击即跳转到正文对应句，不被焦点激活吃掉）
+    this.nowBoxEl = root.createEl('button', 'va-player-now');
+    this.nowBoxEl.type = 'button';
+    const nowHead = this.nowBoxEl.createDiv('va-player-now-head');
+    this.nowPlayingEl = nowHead.createSpan('va-player-now-label');
+    this.nowLocateIconEl = nowHead.createSpan('va-player-now-locate');
+    setIcon(this.nowLocateIconEl, 'locate-fixed');
+    this.nowPlayingTextEl = this.nowBoxEl.createDiv('va-player-now-text');
+    this.nowBoxEl.addEventListener('click', () => {
+      if (!this.player.currentUnit()) return;
+      void this.host.locateCurrentSentence();
     });
 
     // 句内进度条
@@ -371,35 +376,33 @@ export class PlayerPanelView extends ItemView {
     cacheBody.addEventListener('change', keepOpen);
     cacheBody.addEventListener('click', keepOpen);
 
-    this.observePanelSize(root, cacheBody);
+    this.observePanelSize(root);
     // 先拿音色显示名（缓存行要用显示名，但折叠状态不会统计）
     void this.renderOptions();
   }
 
-  private observePanelSize(root: HTMLElement, cacheBody: HTMLElement): void {
+  private observePanelSize(root: HTMLElement): void {
     const viewport = this.contentEl;
     const windowRoot = viewport.ownerDocument.documentElement;
     const fit = (): void => {
-      // 窗口缩窄时，Obsidian 可能保留侧栏的旧宽度，让它超出窗口右缘。
-      const left = Math.max(0, viewport.getBoundingClientRect().left);
-      const visibleWidth = Math.max(0, Math.floor(windowRoot.clientWidth - left));
-      viewport.style.maxWidth = `${visibleWidth}px`;
-      const { clientWidth, clientHeight } = viewport;
-      if (!clientWidth || !clientHeight) return;
+      // 窗口缩窄时，Obsidian 可能保留侧栏的旧宽度让内容超出右缘；仅在确实越界时收敛，
+      // 避免标签页隐藏/折叠时把 maxWidth 锁成 0。宽度适配交由 CSS 容器查询自然平铺与收紧。
+      const rect = viewport.getBoundingClientRect();
+      const visibleWidth = Math.floor(windowRoot.clientWidth - Math.max(0, rect.left));
+      if (rect.width > 0 && rect.right > windowRoot.clientWidth + 1 && visibleWidth >= 140) {
+        viewport.style.maxWidth = `${visibleWidth}px`;
+      } else if (viewport.style.maxWidth) {
+        viewport.style.maxWidth = '';
+      }
 
-      const layoutWidth = Math.max(PLAYER_LAYOUT_WIDTH, clientWidth);
-      root.style.width = `${layoutWidth}px`;
-      // offsetHeight 用未缩放的尺寸。展开的缓存列表由面板滚动承载。
-      const cacheHeight = this.cacheSectionEl.open ? cacheBody.offsetHeight : 0;
-      const playerHeight = root.offsetHeight - cacheHeight;
-      const heightScale = Math.max(MIN_PLAYER_HEIGHT_SCALE, clientHeight / playerHeight);
-      const scale = Math.min(1, clientWidth / layoutWidth, heightScale);
-      root.style.setProperty('--va-player-scale', String(scale));
+      const h = viewport.clientHeight;
+      if (!h) return;
+      root.toggleClass('is-compact-h', h < COMPACT_HEIGHT_PX);
+      root.toggleClass('is-tight-h', h < TIGHT_HEIGHT_PX);
     };
     const observer = new ResizeObserver(fit);
     observer.observe(windowRoot);
     observer.observe(viewport);
-    observer.observe(root);
     this.registerEvent(this.app.workspace.on('resize', fit));
     this.register(() => observer.disconnect());
   }
@@ -596,6 +599,12 @@ export class PlayerPanelView extends ItemView {
     const pos = this.player.getPosition();
     if (!pos) {
       this.scrubberEl.disabled = true;
+      if (!this.player.currentUnit()) {
+        this.scrubberEl.value = '0';
+        this.scrubberEl.max = '0';
+        this.currentTimeEl.setText('0:00');
+        this.durationEl.setText('0:00');
+      }
       return;
     }
     this.scrubberEl.disabled = false;
@@ -646,10 +655,18 @@ export class PlayerPanelView extends ItemView {
       );
       this.nowPlayingTextEl.setText(u.text);
       this.nowPlayingTextEl.addClass('is-live');
+      this.nowBoxEl.disabled = false;
+      this.nowBoxEl.addClass('is-clickable');
+      this.nowBoxEl.ariaLabel = t('player.locate');
+      this.nowBoxEl.title = t('player.locate');
     } else {
       this.nowPlayingEl.setText(s.total ? t('player.open-hint') : t('player.no-content'));
       this.nowPlayingTextEl.setText('');
       this.nowPlayingTextEl.removeClass('is-live');
+      this.nowBoxEl.disabled = true;
+      this.nowBoxEl.removeClass('is-clickable');
+      this.nowBoxEl.removeAttribute('aria-label');
+      this.nowBoxEl.removeAttribute('title');
     }
 
     // 状态行：闲置隐藏

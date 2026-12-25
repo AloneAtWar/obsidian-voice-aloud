@@ -1,11 +1,15 @@
-import { Notice, Plugin, TFile, TFolder, WorkspaceLeaf, debounce } from 'obsidian';
+import { MarkdownView, Notice, Plugin, TFile, TFolder, WorkspaceLeaf, debounce } from 'obsidian';
 import { DEFAULT_SETTINGS, resolveActive, type VoiceAloudSettings } from './core/accounts';
 import {
   NoteHighlighter,
   effectiveText,
+  isElementVisible,
   neighborTexts,
   registerAnnotationPostProcessor,
   wrapAllReadingViews,
+  wrapReadingViewContainer,
+  type PreviewScrollTarget,
+  type PreviewSectionLike,
 } from './core/annotation';
 import { IndexedDbAudioStorage, IndexedDbMetaStore } from './core/cache/indexeddb';
 import { PluginPersistence, type PluginDataIO } from './core/persistence';
@@ -134,9 +138,13 @@ export default class VoiceAloudPlugin extends Plugin {
         new Notice(
           this.settings.followRead ? t('player.follow-read-on') : t('player.follow-read-off'),
         );
-        // 命令路径也刷新面板按钮状态
+        // 命令路径也刷新面板按钮状态；开启跟读时立刻定位到当前句，无需等下一句切换
         this.player.notifyExternal();
+        if (this.settings.followRead && this.player.currentUnit()) {
+          this.highlightCurrent();
+        }
       },
+      locateCurrentSentence: () => this.locateCurrentSentence(),
       isReadCodeActive: () => this.settings.readCodeBlocks,
       toggleReadCode: async () => {
         this.settings.readCodeBlocks = !this.settings.readCodeBlocks;
@@ -420,6 +428,12 @@ export default class VoiceAloudPlugin extends Plugin {
 
     this.registerEvent(
       this.app.workspace.on('file-open', (file) => {
+        // 同一篇已加载的笔记再次触发 file-open（如点击定位切回标签页、多窗格聚焦同一笔记）：
+        // 无需重载句子集，避免误停正在进行的朗读；文档内容变动由 metadataCache.changed 负责
+        if (file && this.activeFile && file.path === this.activeFile.path && this.unitIndex) {
+          this.wrapPreviewSentences();
+          return;
+        }
         void this.reloadActive(file);
       }),
     );
@@ -614,8 +628,62 @@ export default class VoiceAloudPlugin extends Plugin {
     if (this.player.currentUnit()) this.highlightCurrent();
   }
 
-  /** 高亮当前播放句的统一入口：上下文 + 点击处。 */
+  /** 高亮当前播放句的统一入口：上下文 + 点击处 + 活跃笔记视图限定 + 虚拟滚动拉起。 */
   private highlightCurrent(): void {
+    this.syncCurrentHighlight({
+      follow: this.settings.followRead,
+      flash: false,
+      moveCursorInSource: false,
+    });
+  }
+
+  /**
+   * 点击面板当前句预览框：跳转到当前朗读/暂停句子在正文中的精确位置。
+   * - 不受跟读开关限制，始终滚动居中并给出短暂闪烁提示；
+   * - 若当前笔记在后台标签页中则先切回，若已关闭则重新打开；
+   * - 同时兼容阅读视图（含长文档虚拟渲染）与编辑/实时预览视图。
+   */
+  async locateCurrentSentence(): Promise<void> {
+    const unit = this.player.currentUnit();
+    if (!unit) return;
+    let leaves = this.findActiveNoteMarkdownLeaves();
+    if (!leaves.length && this.activeFile) {
+      const leaf = this.app.workspace.getLeaf(false);
+      if (leaf) {
+        await leaf.openFile(this.activeFile);
+        leaves = this.findActiveNoteMarkdownLeaves();
+      }
+    } else if (leaves.length) {
+      const hasVisible = leaves.some((l) => {
+        const v = l.view as MarkdownView;
+        return v.contentEl ? isElementVisible(v.contentEl) : true;
+      });
+      if (!hasVisible) {
+        await this.app.workspace.revealLeaf(leaves[0]);
+      }
+    }
+    this.syncCurrentHighlight({
+      follow: true,
+      flash: true,
+      moveCursorInSource: true,
+    });
+  }
+
+  private findActiveNoteMarkdownLeaves(): WorkspaceLeaf[] {
+    const targetPath = this.activeFile?.path;
+    if (!targetPath) return [];
+    const all = this.app.workspace.getLeavesOfType('markdown');
+    return all.filter((leaf) => {
+      const v = leaf.view;
+      return v instanceof MarkdownView && v.file?.path === targetPath;
+    });
+  }
+
+  private syncCurrentHighlight(opts: {
+    follow: boolean;
+    flash: boolean;
+    moveCursorInSource: boolean;
+  }): void {
     const unit = this.player.currentUnit();
     if (!unit) {
       this.highlighter.setActive(null);
@@ -627,7 +695,76 @@ export default class VoiceAloudPlugin extends Plugin {
     const clicked = this.clickedHighlight;
     const explicit = clicked && clicked.unitIndex === i ? clicked.el : null;
     if (clicked && clicked.unitIndex !== i) this.clickedHighlight = null;
-    this.highlighter.setActive(unit.id, this.settings.followRead, unit.occurrence, ctx, explicit);
+
+    const leaves = this.findActiveNoteMarkdownLeaves();
+    const previewTargets: PreviewScrollTarget[] = [];
+    const sourceViews: MarkdownView[] = [];
+
+    for (const leaf of leaves) {
+      const view = leaf.view;
+      if (!(view instanceof MarkdownView)) continue;
+      if (view.getMode() === 'preview') {
+        const previewMode = view.previewMode as
+          | (MarkdownView['previewMode'] & {
+              renderer?: { sections?: PreviewSectionLike[] };
+            })
+          | undefined;
+        const container = previewMode?.containerEl ?? view.contentEl;
+        if (container) {
+          previewTargets.push({
+            container,
+            applyScroll: (line) => previewMode?.applyScroll?.(line),
+            getSections: () => previewMode?.renderer?.sections,
+            ensureWrapped: (scope) =>
+              wrapReadingViewContainer(
+                scope,
+                () => this.unitIndex,
+                () => this.settings.readCodeBlocks,
+                () => this.settings.readTables,
+              ),
+          });
+        }
+      } else if (view.getMode() === 'source') {
+        if (!view.contentEl || isElementVisible(view.contentEl)) {
+          sourceViews.push(view);
+        }
+      }
+    }
+
+    // 有阅读视图目标（或无 markdown 叶子时的存底场景）时驱动阅读视图高亮/滚动；
+    // 仅在编辑视图下播放时，仍清掉可能残留的旧高亮并滚动编辑器到对应源码行
+    if (previewTargets.length > 0 || leaves.length === 0) {
+      this.highlighter.setActive(unit.id, {
+        follow: opts.follow,
+        occurrence: unit.occurrence,
+        line: unit.line,
+        ctx,
+        explicit,
+        targets: previewTargets.length > 0 ? previewTargets : undefined,
+        flash: opts.flash,
+      });
+    } else {
+      this.highlighter.setActive(null);
+    }
+
+    if (opts.follow && unit.line !== undefined) {
+      for (const view of sourceViews) {
+        const editor = view.editor;
+        if (!editor) continue;
+        const maxLine =
+          typeof editor.lineCount === 'function' ? Math.max(0, editor.lineCount() - 1) : unit.line;
+        const targetLine = Math.max(0, Math.min(unit.line, maxLine));
+        if (opts.moveCursorInSource && typeof editor.setCursor === 'function') {
+          editor.setCursor({ line: targetLine, ch: 0 });
+        }
+        if (typeof editor.scrollIntoView === 'function') {
+          editor.scrollIntoView(
+            { from: { line: targetLine, ch: 0 }, to: { line: targetLine, ch: 0 } },
+            true,
+          );
+        }
+      }
+    }
   }
 
   /** 实机诊断：用当前账号合成一句，返回完整错误信息（含堆栈）。 */

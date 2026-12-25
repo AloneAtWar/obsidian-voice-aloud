@@ -1,11 +1,18 @@
 // @vitest-environment jsdom
-import { beforeAll, describe, expect, it } from 'vitest';
-import { effectiveText, wrapAllReadingViews } from '../src/core/annotation';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  effectiveText,
+  neighborTexts,
+  NoteHighlighter,
+  wrapAllReadingViews,
+  wrapReadingViewContainer,
+  type PreviewSectionLike,
+} from '../src/core/annotation';
 import { buildUnits, UnitIndex, type ReadingUnit } from '../src/core/sentences';
 
 /**
  * 正文标注（阅读视图）的 DOM 回归测试。
- * Obsidian 给 Element 原型挂了 hasClass / addClass 等助手，jsdom 没有——这里补最小实现，
+ * Obsidian 给 Element 原型挂了 hasClass / addClass / removeClass 等助手，jsdom 没有——这里补最小实现，
  * 其余（querySelector、replaceChildren、dataset）jsdom 原生支持。
  */
 beforeAll(() => {
@@ -14,6 +21,9 @@ beforeAll(() => {
   };
   Element.prototype.addClass = function (...classes: string[]): void {
     this.classList.add(...classes);
+  };
+  Element.prototype.removeClass = function (...classes: string[]): void {
+    this.classList.remove(...classes);
   };
 });
 
@@ -27,60 +37,77 @@ const spanTexts = (root: ParentNode): string[] =>
   Array.from(root.querySelectorAll<HTMLElement>('.va-sent')).map((s) => s.textContent ?? '');
 
 describe('行内代码（阅读代码关闭）', () => {
-  it('effectiveText 递归剔除嵌套行内代码（点读定位与标注共用同一口径）', () => {
+  it('effectiveText 默认保留普通行内代码，仅递归剔除音标类行内代码（点读定位与标注共用同一口径）', () => {
     document.body.innerHTML =
-      '<p id="t">Hello <strong><code>ABCDE</code></strong> world!</p>';
+      '<p id="t">Hello <strong><code>ABCDE</code></strong> <code>[ˌkɒnɪˈveɪʃn]</code> <code>404</code>!</p>';
     const p = document.getElementById('t') as HTMLElement;
-    expect(effectiveText(p, true)).toBe('Hello  world!');
-    expect(effectiveText(p, false)).toBe('Hello ABCDE world!');
+    expect(effectiveText(p, true)).toBe('Hello ABCDE  404!');
+    expect(effectiveText(p, false)).toBe('Hello ABCDE [ˌkɒnɪˈveɪʃn] 404!');
   });
 
-  it('嵌套在 strong 里的行内代码不截断后续普通句子', async () => {
-    // 复现：Hello **`ABCDE`** world! Next sentence!
-    // 渲染为 <p>Hello <strong><code>ABCDE</code></strong> world! Next sentence!</p>
-    const md = 'Hello **`ABCDE`** world! Next sentence!';
+  it('普通行内数字/单词在阅读代码关闭时仍计入句子并正确对齐', async () => {
+    const md = '错误码 `404` 与 **`ABCDE`** 完成！Next sentence!';
     const units = await buildUnits(md);
-    // 解析侧整段剔除行内代码 → 两处空格
-    expect(units.map((u) => u.text)).toEqual(['Hello  world!', 'Next sentence!']);
+    expect(units.map((u) => u.text)).toEqual(['错误码 404 与 ABCDE 完成！', 'Next sentence!']);
 
     const root = render(
-      '<p>Hello <strong><code>ABCDE</code></strong> world! Next sentence!</p>',
+      '<p>错误码 <code>404</code> 与 <strong><code>ABCDE</code></strong> 完成！Next sentence!</p>',
     );
     wrapAllReadingViews(() => new UnitIndex(units), () => false);
 
     const spans = Array.from(root.querySelectorAll<HTMLElement>('p > .va-sent'));
     expect(spans).toHaveLength(2);
-    // 代码元素原位保留（视觉不变），但不参与句子长度：第二句必须是完整的 Next sentence!
-    expect(spans[0].textContent).toBe('Hello ABCDE world!');
+    expect(spans[0].textContent).toBe('错误码 404 与 ABCDE 完成！');
+    expect(spans[0].dataset.va).toBe(units[0].id);
+    expect(spans[1].textContent).toBe('Next sentence!');
+    expect(spans[1].dataset.va).toBe(units[1].id);
+  });
+
+  it('嵌套在 strong 里的音标行内代码不截断后续普通句子', async () => {
+    // 复现：Hello **`[ˌkɒnɪˈveɪʃn]`** world! Next sentence!
+    const md = 'Hello **`[ˌkɒnɪˈveɪʃn]`** world! Next sentence!';
+    const units = await buildUnits(md);
+    // 解析侧整段剔除音标行内代码 → 两处空格
+    expect(units.map((u) => u.text)).toEqual(['Hello  world!', 'Next sentence!']);
+
+    const root = render(
+      '<p>Hello <strong><code>[ˌkɒnɪˈveɪʃn]</code></strong> world! Next sentence!</p>',
+    );
+    wrapAllReadingViews(() => new UnitIndex(units), () => false);
+
+    const spans = Array.from(root.querySelectorAll<HTMLElement>('p > .va-sent'));
+    expect(spans).toHaveLength(2);
+    // 音标元素原位保留（视觉不变），但不参与句子长度：第二句必须是完整的 Next sentence!
+    expect(spans[0].textContent).toBe('Hello [ˌkɒnɪˈveɪʃn] world!');
     expect(spans[1].textContent).toBe(' Next sentence!');
     expect(spans[1].dataset.va).toBe(units[1].id);
   });
 
-  it('直接子行内代码仍原位保留且不参与长度', async () => {
-    const md = '先看单词 `example` 再读下一句。后一句。';
+  it('直接子音标行内代码仍原位保留且不参与长度', async () => {
+    const md = 'conversation `[ˌkɒnɪˈveɪʃn]` 再读下一句。后一句。';
     const units = await buildUnits(md);
-    const root = render('<p>先看单词 <code>example</code> 再读下一句。后一句。</p>');
+    const root = render('<p>conversation <code>[ˌkɒnɪˈveɪʃn]</code> 再读下一句。后一句。</p>');
     wrapAllReadingViews(() => new UnitIndex(units), () => false);
     const spans = Array.from(root.querySelectorAll<HTMLElement>('p > .va-sent'));
     expect(spans.map((s) => s.dataset.va)).toEqual(units.map((u) => u.id));
-    // 代码仍在原来的位置（不跑到句首/句尾）
-    expect(spans[0].textContent).toBe('先看单词 example 再读下一句。');
-    expect(root.querySelector('code')?.textContent).toBe('example');
+    // 音标仍在原来的位置（不跑到句首/句尾）
+    expect(spans[0].textContent).toBe('conversation [ˌkɒnɪˈveɪʃn] 再读下一句。');
+    expect(root.querySelector('code')?.textContent).toBe('[ˌkɒnɪˈveɪʃn]');
   });
 });
 
 describe('行内代码（阅读代码开启）', () => {
-  it('嵌套行内代码参与切分，后续句子仍完整', async () => {
-    const md = 'Hello **`ABCDE`** world! Next sentence!';
+  it('嵌套音标行内代码参与切分，后续句子仍完整', async () => {
+    const md = 'Hello **`[ˌkɒnɪˈveɪʃn]`** world! Next sentence!';
     const units = await buildUnits(md, { code: true });
-    expect(units.map((u) => u.text)).toEqual(['Hello ABCDE world!', 'Next sentence!']);
+    expect(units.map((u) => u.text)).toEqual(['Hello [ˌkɒnɪˈveɪʃn] world!', 'Next sentence!']);
 
     const root = render(
-      '<p>Hello <strong><code>ABCDE</code></strong> world! Next sentence!</p>',
+      '<p>Hello <strong><code>[ˌkɒnɪˈveɪʃn]</code></strong> world! Next sentence!</p>',
     );
     wrapAllReadingViews(() => new UnitIndex(units), () => true);
     const spans = Array.from(root.querySelectorAll<HTMLElement>('p > .va-sent'));
-    expect(spans.map((s) => s.textContent)).toEqual(['Hello ABCDE world!', ' Next sentence!']);
+    expect(spans.map((s) => s.textContent)).toEqual(['Hello [ˌkɒnɪˈveɪʃn] world!', ' Next sentence!']);
   });
 });
 
@@ -131,5 +158,179 @@ describe('代码块按行包装（阅读代码开启）', () => {
     const root = render('<pre><code><span class="token">ab\ncd</span>\n</code></pre>');
     wrapAllReadingViews(() => new UnitIndex(units), () => true);
     expect(codeOf(root).textContent).toBe('ab\ncd\n');
+  });
+});
+
+describe('软换行 <br>、标题装饰与嵌套列表标注', () => {
+  it('Obsidian 软换行渲染为 <br> 时两行分别包装成 .va-sent 且保留 <br>', async () => {
+    const md = '核心要点：\n补充说明';
+    const units = await buildUnits(md);
+    expect(units.map((u) => u.text)).toEqual(['核心要点：', '补充说明']);
+
+    const root = render('<p>核心要点：<br>补充说明</p>');
+    wrapAllReadingViews(() => new UnitIndex(units));
+
+    const spans = Array.from(root.querySelectorAll<HTMLElement>('.va-sent'));
+    expect(spans.map((s) => s.textContent)).toEqual(['核心要点：', '补充说明']);
+    expect(spans.map((s) => s.dataset.va)).toEqual(units.map((u) => u.id));
+    expect(root.querySelector('p br')).not.toBeNull();
+  });
+
+  it('标题折叠图标留在 .va-sent 外部，嵌套列表父项不挪到子列表之后', async () => {
+    const md = '## 章节标题\n\n- 父项一句。\n  - 子项一句。';
+    const units = await buildUnits(md);
+    const root = render(
+      '<h2><div class="heading-collapse-indicator collapse-indicator"></div>章节标题</h2>' +
+        '<ul><li>父项一句。<ul><li>子项一句。</li></ul></li></ul>',
+    );
+    wrapAllReadingViews(() => new UnitIndex(units));
+
+    const h2 = root.querySelector('h2') as HTMLElement;
+    expect(h2.firstElementChild?.classList.contains('heading-collapse-indicator')).toBe(true);
+    expect(h2.querySelector<HTMLElement>('.va-sent')?.dataset.va).toBe(units[0].id);
+
+    const outerLi = root.querySelector('ul > li') as HTMLElement;
+    expect(outerLi.firstElementChild?.classList.contains('va-sent')).toBe(true);
+    expect(outerLi.lastElementChild?.tagName).toBe('UL');
+  });
+
+  it('neighborTexts 收录同段落内的相邻句子，重复句上下文不再漏匹配', async () => {
+    const md = '前句甲。总结。后句乙。';
+    const units = await buildUnits(md);
+    const root = render('<p>前句甲。总结。后句乙。</p>');
+    wrapAllReadingViews(() => new UnitIndex(units));
+    const spans = Array.from(root.querySelectorAll<HTMLElement>('.va-sent'));
+    expect(spans).toHaveLength(3);
+    const nt = neighborTexts(spans[1]);
+    expect(nt.prevBlocks[0]).toBe('前句甲。');
+    expect(nt.nextBlocks[0]).toBe('后句乙。');
+  });
+});
+
+describe('NoteHighlighter 跟读与虚拟化滚动', () => {
+  it('跳过 display:none 的隐藏标签页，只在可见阅读视图中高亮并滚动', async () => {
+    const units = await buildUnits('唯一目标句。');
+    document.body.innerHTML =
+      '<div class="markdown-preview-view" style="display:none"><p>唯一目标句。</p></div>' +
+      '<div class="markdown-preview-view" id="visible"><p>唯一目标句。</p></div>';
+    wrapAllReadingViews(() => new UnitIndex(units));
+
+    const [hiddenView, visibleView] = Array.from(
+      document.querySelectorAll<HTMLElement>('.markdown-preview-view'),
+    );
+    const hiddenScroll = vi.fn();
+    const visibleScroll = vi.fn();
+    hiddenView.querySelector('.va-sent')!.scrollIntoView = hiddenScroll;
+    visibleView.querySelector('.va-sent')!.scrollIntoView = visibleScroll;
+
+    const hl = new NoteHighlighter();
+    hl.setActive(units[0].id, { follow: true, line: units[0].line });
+
+    expect(hiddenView.querySelector('.va-active')).toBeNull();
+    expect(visibleView.querySelector('.va-active')).not.toBeNull();
+    expect(hiddenScroll).not.toHaveBeenCalled();
+    expect(visibleScroll).toHaveBeenCalledTimes(1);
+  });
+
+  it('长文档虚拟化区块未渲染时触发 applyScroll(line) 拉起渲染，挂载后自动补包装并高亮居中', async () => {
+    vi.useFakeTimers();
+    try {
+      const md = ['总结。', '', '中间段落。', '', '总结。'].join('\n');
+      const units = await buildUnits(md);
+      const index = new UnitIndex(units);
+      document.body.innerHTML =
+        '<div class="markdown-preview-view">' +
+        '<div id="sec0"><p>总结。</p></div>' +
+        '<div id="sec4"></div>' +
+        '</div>';
+      const container = document.querySelector<HTMLElement>('.markdown-preview-view')!;
+      const sec0 = document.getElementById('sec0')!;
+      const sec4 = document.getElementById('sec4')!;
+      wrapReadingViewContainer(sec0, () => index);
+
+      const sections: PreviewSectionLike[] = [
+        { el: sec0, lineStart: 0, lineEnd: 0, rendered: true },
+        { el: sec4, lineStart: 4, lineEnd: 4, rendered: false },
+      ];
+
+      const scrollSpy = vi.fn();
+      const applyScroll = vi.fn((line: number) => {
+        if (line === 4) {
+          // 模拟 Obsidian 滚动后挂载第 4 行区块
+          sec4.innerHTML = '<p>总结。</p>';
+          sections[1].rendered = true;
+        }
+      });
+
+      const hl = new NoteHighlighter();
+      hl.setActive(units[2].id, {
+        follow: true,
+        occurrence: units[2].occurrence,
+        line: units[2].line,
+        flash: true,
+        targets: [
+          {
+            container,
+            applyScroll,
+            getSections: () => sections,
+            ensureWrapped: (scope) => {
+              wrapReadingViewContainer(scope, () => index);
+              const s = scope.querySelector<HTMLElement>('.va-sent');
+              if (s) s.scrollIntoView = scrollSpy;
+            },
+          },
+        ],
+      });
+
+      // 不应误高亮第 0 行的同名句；应立即触发 applyScroll(4)
+      expect(sec0.querySelector('.va-active')).toBeNull();
+      expect(applyScroll).toHaveBeenCalledWith(4);
+
+      vi.advanceTimersByTime(100);
+      const activeInSec4 = sec4.querySelector<HTMLElement>('.va-sent.va-active');
+      expect(activeInSec4).not.toBeNull();
+      expect(activeInSec4?.classList.contains('va-locate-flash')).toBe(true);
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('跟读关闭（follow: false）时不触发 applyScroll 也不滚动', async () => {
+    const units = await buildUnits('测试句。');
+    document.body.innerHTML = '<div class="markdown-preview-view"></div>';
+    const container = document.querySelector<HTMLElement>('.markdown-preview-view')!;
+    const applyScroll = vi.fn();
+
+    const hl = new NoteHighlighter();
+    hl.setActive(units[0].id, {
+      follow: false,
+      line: units[0].line,
+      targets: [{ container, applyScroll }],
+    });
+    expect(applyScroll).not.toHaveBeenCalled();
+  });
+
+  it('句子无法包装为 .va-sent（如公式段落）但对应行区块已渲染时，回退滚动该区块不断流', async () => {
+    const units = await buildUnits('公式 $E=mc^2$。');
+    document.body.innerHTML =
+      '<div class="markdown-preview-view"><div id="math-sec"><p><span class="math">E=mc2</span></p></div></div>';
+    const container = document.querySelector<HTMLElement>('.markdown-preview-view')!;
+    const mathSec = document.getElementById('math-sec')!;
+    const scrollSpy = vi.fn();
+    mathSec.scrollIntoView = scrollSpy;
+
+    const hl = new NoteHighlighter();
+    hl.setActive(units[0].id, {
+      follow: true,
+      line: 0,
+      targets: [
+        {
+          container,
+          getSections: () => [{ el: mathSec, lineStart: 0, lineEnd: 0, rendered: true }],
+        },
+      ],
+    });
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
   });
 });

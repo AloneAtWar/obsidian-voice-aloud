@@ -5,6 +5,8 @@ export interface ReadingUnit {
   id: string;
   /** 同 id（重复文本）在文档中的第几个出现（0 起，按文档顺序）：高亮/点击/续播据此锁定具体某一句 */
   occurrence: number;
+  /** 该句在原始 Markdown 文档中的 0-based 行号（含 frontmatter 偏移），用于虚拟滚动与编辑视图定位 */
+  line?: number;
   text: string;
   kind: 'heading' | 'text';
   heading: string | null;
@@ -169,25 +171,75 @@ export function splitLinesExact(text: string): string[] {
   return out;
 }
 
-/** 与渲染后文本对齐：去 wikilink/markdown 链接外壳、加粗与斜体标记、列表前缀与任务勾选框。
- *  keepInlineCode=false（阅读代码关闭，默认）时行内代码整段剔除（如词表单词后的注音不朗读）；
- *  为 true 时保留代码内容（仅去反引号），与「阅读代码」开关一致。 */
+/**
+ * 判断行内代码内容是否为音标（如 `[ˌkɒnɪˈveɪʃn]`、`/ˈkʌstəmə(r)/`、`英 [ˈkʌstəmə(r)] 美 [ˈkʌstəmər]`）。
+ * 要求由 `[...]` 或 `/.../` 包裹且内部含 IPA 音标字符，避免误伤普通数字/单词/代码（如 `404`、`API`、`[1, 2]`、`/api/voices`）。
+ */
+const PHONETIC_ITEM = '(?:(?:UK|US|BrE|AmE|英|美)\\s*)?(?:\\[[^\\]]+\\]|\\/[^/]+\\/)';
+const PHONETIC_INLINE = new RegExp(`^${PHONETIC_ITEM}(?:\\s*(?:[;/,]|or)?\\s*${PHONETIC_ITEM})*$`);
+const IPA_CHAR = /[ˈˌːˑ\u0250-\u02afæðŋθ]/;
+
+export function isPhoneticInlineCode(code: string): boolean {
+  const trimmed = code.trim();
+  return PHONETIC_INLINE.test(trimmed) && IPA_CHAR.test(trimmed);
+}
+
+/** 行内代码是否应跳过朗读：仅当阅读代码关闭且内容为音标时跳过；普通行内数字/单词默认保留。 */
+export function shouldSkipInlineCode(code: string, keepAllInlineCode = false): boolean {
+  return !keepAllInlineCode && isPhoneticInlineCode(code);
+}
+
+/**
+ * 剥行内 Markdown 语法（不含块级列表前缀，供标题与正文共用）：
+ * 嵌入/图片、wikilink、markdown 链接、行内代码、Obsidian 注释/高亮/删除线、加粗与斜体、转义标点。
+ * 先暂存行内代码与反斜杠转义，避免代码内的 == / ~~ / __ / * 被误当成 Markdown 语法剥掉。
+ */
+export function cleanInlineFormatting(line: string, keepAllInlineCode = false): string {
+  const saved: string[] = [];
+  const stash = (value: string): string => {
+    const token = `\uE000${saved.length}\uE001`;
+    saved.push(value);
+    return token;
+  };
+  const cleaned = line
+    // 行内代码先暂存：默认保留内容（仅去反引号），仅在阅读代码关闭时跳过音标（如词表单词后的注音）
+    .replace(/`([^`]*)`/g, (_m, code: string) =>
+      stash(shouldSkipInlineCode(code, keepAllInlineCode) ? '' : code),
+    )
+    // 反斜杠转义标点先暂存，避免 \*a\* 被当成斜体剥掉，同时还原为渲染后的字面符号
+    .replace(/\\([\\`*_{}[\]()#+\-.!~=|<>])/g, (_m, ch: string) => stash(ch))
+    // Obsidian 注释（阅读视图不可见）
+    .replace(/%%.*?%%/g, '')
+    .replace(/!\[\[[^\]]*\]\]/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, a: string, b?: string) =>
+      b !== undefined ? b : a,
+    )
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    // Obsidian 高亮与 GFM 删除线（首尾非空白，避免误伤 `a == b == c`）
+    .replace(/==(\S(?:[^=\n]*\S)?)==/g, '$1')
+    .replace(/~~(\S(?:[^~\n]*\S)?)~~/g, '$1')
+    // 加粗与斜体（下划线形式仅在非 ASCII 单词边界生效，保护 snake_case 标识符）
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
+    .replace(/\*\*([^*]*)\*\*/g, '$1')
+    .replace(/(^|[^\w])___([^_\n]+)___(?=[^\w]|$)/g, '$1$2')
+    .replace(/(^|[^\w])__([^_\n]+)__(?=[^\w]|$)/g, '$1$2')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, '$1$2');
+  return cleaned.replace(/\uE000(\d+)\uE001/g, (_m, idx: string) => saved[Number(idx)] ?? '');
+}
+
+/**
+ * 与渲染后文本对齐：先剥块级列表前缀与任务勾选框（与 CommonMark 解析顺序一致，避免误伤 `**1.** 重点`），
+ * 再剥行内 Markdown 语法。仅剥真正的 Markdown 有序列表（`1. `），不误伤中文编号（`1、 `）。
+ */
 export function cleanInlineMarkdown(line: string, keepInlineCode = false): string {
-  return (
-    line
-      .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, a: string, b?: string) =>
-        b !== undefined ? b : a,
-      )
-      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-      // 行内代码：渲染后反引号消失（变成 <code>）；关闭阅读代码时连内容一起剔除
-      .replace(/`([^`]*)`/g, (_m, code: string) => (keepInlineCode ? code : ''))
-      .replace(/\*\*([^*]*)\*\*/g, '$1')
-      .replace(/\*([^*]+)\*/g, '$1')
-      // 任务列表项：列表前缀连同勾选框语法一起去掉（渲染后的 checkbox 元素不含文本，留着就对不上）
-      .replace(/^\s*(?:[-*+]|\d+[.、])\s+\[[ xX]\]\s+/, '')
-      .replace(/^\s*[-*+]\s+/, '')
-      .replace(/^\s*\d+[.、]\s+/, '')
-  );
+  const withoutListPrefix = line
+    // 任务列表项：列表前缀连同勾选框语法一起去掉（渲染后的 checkbox 元素不含文本，留着就对不上）
+    .replace(/^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s+/, '')
+    .replace(/^\s*[-*+]\s+/, '')
+    .replace(/^\s*\d+\.\s+/, '');
+  return cleanInlineFormatting(withoutListPrefix, keepInlineCode);
 }
 
 /** 拆表格行：去首尾 |，按未转义 | 切格，\\| 转为字面 |。 */
@@ -230,7 +282,9 @@ export async function buildUnits(
 ): Promise<ReadingUnit[]> {
   const includeCode = options.code === true;
   const includeTables = options.tables === true;
-  const body = stripFrontmatter(md);
+  const fmMatch = md.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  const startLine = fmMatch ? fmMatch[0].split('\n').length - 1 : 0;
+  const body = fmMatch ? md.slice(fmMatch[0].length) : md;
   if (!body) return [];
   const units: ReadingUnit[] = [];
   // 同 id 句子的出现序号（文档顺序）：重复文本也各有唯一 (id, occurrence)
@@ -240,18 +294,22 @@ export async function buildUnits(
     kind: 'heading' | 'text',
     heading: string | null,
     level: number,
+    line: number,
   ): Promise<void> => {
     const id = await sha256Hex(canonText(text));
     const occurrence = seen.get(id) ?? 0;
     seen.set(id, occurrence + 1);
-    units.push({ id, occurrence, text, kind, heading, level });
+    units.push({ id, occurrence, line, text, kind, heading, level });
   };
   let heading: string | null = null;
   let level = 2;
   let inFence = false;
   // 主题分隔线（--- / *** / ___）不是内容，不产生朗读单元
   const THEMATIC_BREAK = /^(?:-{3,}|\*{3,}|_{3,})$/;
-  for (const rawLine of body.split('\n')) {
+  const rawLines = body.split('\n');
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const rawLine = rawLines[lineIdx];
+    const lineNum = startLine + lineIdx;
     const raw = rawLine.trim();
     // 代码围栏内部整行跳过；开合围栏线都可能带 > 前缀（引用内围栏），故剥前缀后再判断
     if (inFence) {
@@ -261,7 +319,7 @@ export async function buildUnits(
       }
       // 阅读代码开启：代码行原文成为一个朗读单元（不清洗 markdown、不按标点断句）
       if (includeCode && raw) {
-        await push(raw, 'text', heading, level);
+        await push(raw, 'text', heading, level, lineNum);
       }
       continue;
     }
@@ -276,11 +334,10 @@ export async function buildUnits(
     }
     const h = line.match(/^(#{1,6})\s+(.+?)\s*(?:%%t=[\d.]+%%)?\s*$/);
     if (h) {
-      heading = h[2];
+      heading = cleanInlineFormatting(h[2], includeCode).trim();
       level = h[1].length;
-      const text = heading.trim();
-      if (text) {
-        await push(text, 'heading', null, level);
+      if (heading) {
+        await push(heading, 'heading', null, level, lineNum);
       }
       continue;
     }
@@ -293,12 +350,12 @@ export async function buildUnits(
         const clean = cleanInlineMarkdown(cell, includeCode);
         for (const piece of splitParagraphExact(clean)) {
           const text = piece.trim();
-          if (text) await push(text, 'text', heading, level);
+          if (text) await push(text, 'text', heading, level, lineNum);
         }
       }
       continue;
     }
-    if (!line || line.startsWith('!') || THEMATIC_BREAK.test(line)) {
+    if (!line || THEMATIC_BREAK.test(line)) {
       continue;
     }
     // 按行切句：一行一句（词表「每行一个单词」天然一单词一句，有无注音都一样）。
@@ -307,7 +364,7 @@ export async function buildUnits(
     for (const piece of splitParagraphExact(clean)) {
       const text = piece.trim();
       if (text) {
-        await push(text, 'text', heading, level);
+        await push(text, 'text', heading, level, lineNum);
       }
     }
   }

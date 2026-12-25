@@ -3,7 +3,9 @@ import {
   blockMatchScore,
   buildUnits,
   canonText,
+  cleanInlineFormatting,
   cleanInlineMarkdown,
+  isPhoneticInlineCode,
   isTableSeparator,
   locateUnit,
   neighborUnitTexts,
@@ -155,9 +157,52 @@ describe('cleanInlineMarkdown', () => {
     expect(cleanInlineMarkdown('[文字](http://x)**粗***斜*')).toBe('文字粗斜');
   });
 
-  it('剥列表前缀', () => {
+  it('剥列表前缀（不误伤中文顿号编号与加粗/行内代码开头的数字）', () => {
     expect(cleanInlineMarkdown('- 项目一')).toBe('项目一');
     expect(cleanInlineMarkdown('12. 项目十二')).toBe('项目十二');
+    expect(cleanInlineMarkdown('1、 第一点')).toBe('1、 第一点');
+    expect(cleanInlineMarkdown('1、第一点')).toBe('1、第一点');
+    expect(cleanInlineMarkdown('**1.** 重点')).toBe('1. 重点');
+    expect(cleanInlineMarkdown('`1.` 重点')).toBe('1. 重点');
+  });
+
+  it('行内代码：普通数字/单词默认保留，音标默认跳过', () => {
+    expect(isPhoneticInlineCode('[ˌkɒnɪˈveɪʃn]')).toBe(true);
+    expect(isPhoneticInlineCode('/ˈkʌstəmə(r)/')).toBe(true);
+    expect(isPhoneticInlineCode('英 [ˈkʌstəmə(r)] 美 [ˈkʌstəmər]')).toBe(true);
+    expect(isPhoneticInlineCode('404')).toBe(false);
+    expect(isPhoneticInlineCode('API')).toBe(false);
+    expect(isPhoneticInlineCode('[1, 2]')).toBe(false);
+    expect(isPhoneticInlineCode('/api/voices')).toBe(false);
+
+    expect(cleanInlineMarkdown('错误码 `404` 与 `API` 接口')).toBe('错误码 404 与 API 接口');
+    expect(cleanInlineMarkdown('conversation `[ˌkɒnɪˈveɪʃn]`')).toBe('conversation ');
+    expect(cleanInlineMarkdown('conversation `[ˌkɒnɪˈveɪʃn]`', true)).toBe(
+      'conversation [ˌkɒnɪˈveɪʃn]',
+    );
+  });
+
+  it('剥嵌入与图片语法，不误伤普通感叹号文本', () => {
+    expect(cleanInlineFormatting('看这里 ![[pic.png]] 和 ![logo](a.png) 结束')).toBe(
+      '看这里  和  结束',
+    );
+    expect(cleanInlineFormatting('!Important 注意')).toBe('!Important 注意');
+  });
+
+  it('剥高亮/删除线/下划线粗斜体/注释与转义，同时保护行内代码与 snake_case', () => {
+    expect(cleanInlineFormatting('==高亮== 和 ~~删除~~ 和 __粗体__ 和 _斜体_')).toBe(
+      '高亮 和 删除 和 粗体 和 斜体',
+    );
+    expect(cleanInlineFormatting('前置 %%隐藏注释%% 后置')).toBe('前置  后置');
+    expect(cleanInlineFormatting('保留 foo_bar_baz 与 a == b == c')).toBe(
+      '保留 foo_bar_baz 与 a == b == c',
+    );
+    expect(cleanInlineFormatting('代码 `a == b == c` 与 `foo_bar_baz` 与 `a * b * c`')).toBe(
+      '代码 a == b == c 与 foo_bar_baz 与 a * b * c',
+    );
+    expect(cleanInlineFormatting('转义 \\*不斜体\\* 与 1\\. 标题')).toBe(
+      '转义 *不斜体* 与 1. 标题',
+    );
   });
 
   it('任务列表项连勾选框语法一起剥（渲染后的 checkbox 不含文本）', () => {
@@ -211,6 +256,8 @@ describe('buildUnits', () => {
     expect(units[0].kind).toBe('heading');
     expect(units[1].kind).toBe('text');
     expect(units[1].heading).toBe('标题一');
+    // line 为原始文档 0-based 行号（计入 3 行 frontmatter）
+    expect(units.map((u) => u.line)).toEqual([3, 5, 5, 10, 18]);
   });
 
   it('引用：嵌套、callout 标记、引用内列表/标题', async () => {
@@ -278,6 +325,25 @@ describe('buildUnits', () => {
       'I would like to convey my thanks.',
       'Your generous help made it better.',
       'Sincerely Yours,',
+    ]);
+  });
+
+  it('普通行内数字/单词、中文编号、!开头正文与带格式标题都不丢字', async () => {
+    const md = [
+      '## 1. 关于 **HTTP** 与 `404`',
+      '',
+      '错误码 `404` 表示 `Not Found`。',
+      '1、 第一点说明。',
+      '!Important 提醒。',
+      '![alt](img.png)',
+    ].join('\n');
+    const texts = (await buildUnits(md)).map((u) => u.text);
+    expect(texts).toEqual([
+      '1. 关于 HTTP 与 404',
+      '错误码 404 表示 Not Found。',
+      '1、 第一点说明。',
+      '!',
+      'Important 提醒。',
     ]);
   });
 

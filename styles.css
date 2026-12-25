@@ -21,6 +21,21 @@
   box-shadow: inset 0 -2px 0 var(--text-accent);
 }
 
+.va-sent.va-locate-flash {
+  animation: va-locate-pulse 0.9s ease-out;
+}
+
+@keyframes va-locate-pulse {
+  0% {
+    background: color-mix(in srgb, var(--interactive-accent) 34%, transparent);
+    box-shadow: inset 0 -2px 0 var(--interactive-accent);
+  }
+  100% {
+    background: var(--background-modifier-active-hover);
+    box-shadow: inset 0 -2px 0 var(--text-accent);
+  }
+}
+
 /* ===== Player 面板（视觉参考 obsidian-voice） ===== */
 
 .va-view {
@@ -31,26 +46,29 @@
 .workspace-leaf-content .view-content.va-player-view {
   min-width: 0;
   padding: 0;
-  overflow: auto;
-  scrollbar-gutter: stable;
+  overflow-x: hidden;
+  overflow-y: auto;
+  container-type: inline-size;
+  container-name: va-player;
 }
 
 .va-player {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  min-width: 0;
   box-sizing: border-box;
-  margin-inline: auto;
-  gap: 14px;
-  padding: 16px 14px;
-  zoom: var(--va-player-scale, 1);
+  gap: clamp(8px, 3cqi, 14px);
+  padding: clamp(10px, 3.5cqi, 16px) clamp(8px, 3.5cqi, 16px);
 }
 
 .va-player-header {
   text-align: center;
+  min-width: 0;
 }
 
 .va-player-title {
-  font-size: 1.05em;
+  font-size: clamp(13px, 4.2cqi, 16px);
   font-weight: 600;
   color: var(--text-normal);
   overflow: hidden;
@@ -59,7 +77,7 @@
 }
 
 .va-player-subtitle {
-  font-size: 0.8em;
+  font-size: clamp(11px, 3.2cqi, 12.5px);
   color: var(--text-muted);
   margin-top: 2px;
   overflow: hidden;
@@ -67,24 +85,54 @@
   white-space: nowrap;
 }
 
-/* 当前句展示（点击定位正文） */
-.va-player-now {
-  padding: 10px 12px;
-  border-radius: var(--radius-m);
-  background: var(--background-secondary);
-  border-left: 3px solid var(--interactive-accent);
-  cursor: pointer;
-  min-height: 58px;
+/* 当前句展示（真 <button>：高优先级覆盖 Obsidian 默认 button 样式，保持卡片外貌与单击即跳） */
+.va-player button.va-player-now {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: clamp(46px, 14cqi, 58px);
+  padding: clamp(8px, 2.5cqi, 10px) clamp(8px, 3cqi, 12px);
+  margin: 0;
   gap: 4px;
+  text-align: left;
+  white-space: normal;
+  font-family: inherit;
+  border: none;
+  border-radius: var(--radius-m);
+  border-left: 3px solid var(--interactive-accent);
+  background: var(--background-secondary);
+  box-shadow: none;
+  cursor: default;
+  transition: background-color 0.15s ease;
 }
 
-.va-player-now:hover {
+.va-player button.va-player-now.is-clickable {
+  cursor: pointer;
+}
+
+.va-player button.va-player-now.is-clickable:hover {
   background: var(--background-modifier-hover);
 }
 
+.va-player button.va-player-now:disabled {
+  opacity: 1;
+}
+
+.va-player-now-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
 .va-player-now-label {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: var(--font-smallest);
   color: var(--text-faint);
   white-space: nowrap;
@@ -92,14 +140,37 @@
   text-overflow: ellipsis;
 }
 
+.va-player-now-locate {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  transition: color 0.15s ease;
+}
+
+.va-player-now-locate svg {
+  width: 13px;
+  height: 13px;
+}
+
+.va-player button.va-player-now.is-clickable .va-player-now-locate {
+  display: inline-flex;
+}
+
+.va-player button.va-player-now.is-clickable:hover .va-player-now-locate {
+  color: var(--interactive-accent);
+}
+
 .va-player-now-text {
-  font-size: var(--font-small);
-  line-height: 1.6;
+  font-size: clamp(12px, 3.4cqi, 13.5px);
+  line-height: 1.55;
   color: var(--text-faint);
   display: -webkit-box;
   -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  word-break: break-word;
 }
 
 .va-player-now-text.is-live {
@@ -110,12 +181,15 @@
 .va-player-seek {
   display: flex;
   align-items: center;
-  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  gap: clamp(4px, 2cqi, 8px);
 }
 
 .va-player-scrubber {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  width: 100%;
 }
 
 .va-player-scrubber:disabled {
@@ -123,19 +197,22 @@
 }
 
 .va-player-time {
-  font-size: 11px;
+  flex: 0 0 auto;
+  font-size: clamp(10px, 3cqi, 11px);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
-  min-width: 36px;
+  min-width: clamp(28px, 9cqi, 36px);
   text-align: center;
 }
 
-/* 传输控制 */
+/* 传输控制：窄屏自然缩小按钮与间距，宽屏保持适中大小不夸张放大 */
 .va-player-transport {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 18px;
+  width: 100%;
+  min-width: 0;
+  gap: clamp(4px, 3.5cqi, 18px);
 }
 
 .va-player-btn {
@@ -168,70 +245,89 @@
 }
 
 .va-player-btn svg {
-  width: 22px;
-  height: 22px;
+  width: clamp(15px, 5cqi, 22px);
+  height: clamp(15px, 5cqi, 22px);
 }
 
-.va-player-skip {
+.va-player .va-player-btn {
+  padding: 0;
+  margin: 0;
+}
+
+.va-player .va-player-skip {
   position: relative;
-  width: 44px;
-  height: 44px;
+  width: clamp(30px, 10.5cqi, 44px);
+  height: clamp(30px, 10.5cqi, 44px);
   color: var(--text-muted);
 }
 
-.va-player-skip:hover {
+.va-player .va-player-skip:hover {
   color: var(--text-normal);
 }
 
-.va-player-skip svg {
-  width: 20px;
-  height: 20px;
+.va-player .va-player-skip svg {
+  width: clamp(14px, 4.8cqi, 20px);
+  height: clamp(14px, 4.8cqi, 20px);
 }
 
 .va-player-skip-label {
   position: absolute;
   bottom: 2px;
-  right: 4px;
-  font-size: 9px;
+  right: 3px;
+  font-size: clamp(8px, 2.3cqi, 9px);
   font-weight: 600;
+  line-height: 1;
   color: var(--text-muted);
 }
 
-.va-player-track {
-  width: 36px;
-  height: 36px;
+.va-player .va-player-track {
+  width: clamp(26px, 8.8cqi, 36px);
+  height: clamp(26px, 8.8cqi, 36px);
   color: var(--text-muted);
 }
 
-.va-player-track:hover {
+.va-player .va-player-track:hover {
   color: var(--text-normal);
 }
 
-.va-player-play {
-  width: 64px;
-  height: 64px;
-  background: var(--interactive-accent);
-  color: var(--text-on-accent);
+.va-player .va-player-play {
+  width: clamp(40px, 14cqi, 60px);
+  height: clamp(40px, 14cqi, 60px);
   font-weight: 600;
   font-size: 14px;
   font-variant-numeric: tabular-nums;
+}
+
+.va-player-play {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
 }
 
 .va-player-play:hover {
   background: var(--interactive-accent-hover);
 }
 
-.va-player-play svg {
-  width: 26px;
-  height: 26px;
+.va-player .va-player-play svg {
+  width: clamp(18px, 6cqi, 26px);
+  height: clamp(18px, 6cqi, 26px);
 }
 
-/* 次级控制排 */
+/* 次级控制排：平铺居中，空间不足时自然折行不裁切 */
 .va-player-secondary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 18px;
+  width: 100%;
+  min-width: 0;
+  gap: clamp(6px, 2cqi, 10px) clamp(4px, 3cqi, 16px);
+}
+
+.va-player .va-player-toggle,
+.va-player .va-player-pregen {
+  min-width: clamp(26px, 8cqi, 32px);
+  height: clamp(26px, 8cqi, 32px);
+  padding: 0 clamp(4px, 1.5cqi, 6px);
 }
 
 .va-player-toggle,
@@ -240,9 +336,6 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  min-width: 32px;
-  height: 32px;
-  padding: 0 6px;
   border-radius: var(--radius-s);
   cursor: pointer;
   color: var(--text-muted);
@@ -254,6 +347,12 @@
   appearance: none;
   font-size: var(--font-smallest);
   font-variant-numeric: tabular-nums;
+}
+
+.va-player-toggle svg,
+.va-player-pregen svg {
+  width: clamp(14px, 4.2cqi, 16px);
+  height: clamp(14px, 4.2cqi, 16px);
 }
 
 .va-player-toggle:hover,
@@ -268,11 +367,6 @@
 
 .va-player-pregen.is-active {
   color: var(--interactive-accent);
-}
-
-.va-player-pregen svg {
-  width: 16px;
-  height: 16px;
 }
 
 /* 预生成按钮：已入队等待中（总句数未知）→ 波形脉冲 */
@@ -299,25 +393,28 @@
 /* 语速组 */
 .va-player-speed {
   display: flex;
-  flex: none;
+  flex: 0 0 auto;
   align-items: center;
-  gap: 4px;
+  gap: clamp(2px, 1cqi, 4px);
+}
+
+.va-player .va-player-speed-btn {
+  width: clamp(24px, 7cqi, 28px);
+  height: clamp(24px, 7cqi, 28px);
+  padding: 0;
+  margin: 0;
 }
 
 .va-player-speed-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
   border-radius: var(--radius-s);
   cursor: pointer;
   color: var(--text-muted);
   /* 重置原生 button 样式 */
   background: none;
   border: none;
-  padding: 0;
-  margin: 0;
   font: inherit;
   box-shadow: none;
   appearance: none;
@@ -329,14 +426,14 @@
 }
 
 .va-player-speed-btn svg {
-  width: 14px;
-  height: 14px;
+  width: clamp(12px, 3.6cqi, 14px);
+  height: clamp(12px, 3.6cqi, 14px);
 }
 
 .va-player-speed-value {
-  min-width: 40px;
+  min-width: clamp(32px, 9cqi, 40px);
   text-align: center;
-  font-size: 12px;
+  font-size: clamp(11px, 3cqi, 12px);
   font-variant-numeric: tabular-nums;
   color: var(--text-normal);
 }
@@ -358,28 +455,119 @@
   display: none;
 }
 
-/* 账号 / 音色选择行 */
+/* 账号 / 音色选择行：宽屏并排平铺，窄屏自动折行满宽展示避免文字挤碎 */
 .va-player-options {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  gap: clamp(6px, 2cqi, 8px);
 }
 
 .va-player-select {
-  flex: 1;
+  flex: 1 1 130px;
   min-width: 0;
-  font-size: var(--font-smaller);
+  max-width: 100%;
+  font-size: clamp(11.5px, 3.2cqi, 13px);
   color: var(--text-normal);
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-s);
-  padding: 3px 6px;
+  padding: 4px 6px;
 }
 
 .va-player-voice-row {
-  flex: 1;
+  flex: 1 1 130px;
   min-width: 0;
   display: flex;
+}
+
+.va-player-voice-row .va-player-select {
+  flex: 1 1 auto;
+  width: 100%;
+}
+
+/* 窄侧栏容器断点：进一步收紧边距与控件，确保无横向溢出 */
+@container va-player (max-width: 260px) {
+  .va-player button.va-player-now {
+    min-height: 44px;
+  }
+
+  .va-player-now-text {
+    -webkit-line-clamp: 3;
+  }
+
+  .va-player-options {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .va-player-select,
+  .va-player-voice-row {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+}
+
+@container va-player (max-width: 210px) {
+  .va-player {
+    padding: 8px 6px;
+    gap: 8px;
+  }
+
+  .va-player-transport {
+    gap: 3px;
+  }
+
+  .va-player .va-player-play {
+    width: 36px;
+    height: 36px;
+  }
+
+  .va-player .va-player-skip {
+    width: 28px;
+    height: 28px;
+  }
+
+  .va-player .va-player-track {
+    width: 24px;
+    height: 24px;
+  }
+}
+
+/* 高度受限（例如右侧栏上下分屏）：保持横向 100% 平铺，仅压缩纵向密度 */
+.va-player.is-compact-h {
+  gap: 8px;
+  padding-block: 10px;
+}
+
+.va-player.is-compact-h button.va-player-now {
+  min-height: 40px;
+  padding-block: 6px;
+}
+
+.va-player.is-compact-h .va-player-now-text {
+  -webkit-line-clamp: 2;
+}
+
+.va-player.is-compact-h .va-player-play {
+  width: clamp(38px, 12cqi, 48px);
+  height: clamp(38px, 12cqi, 48px);
+}
+
+.va-player.is-compact-h .va-player-cache {
+  margin-top: 4px;
+  padding-top: 6px;
+}
+
+.va-player.is-tight-h {
+  gap: 6px;
+  padding-block: 8px;
+}
+
+.va-player.is-tight-h .va-player-now-text {
+  -webkit-line-clamp: 1;
 }
 
 /* 播放大圆钮：合成中转圈 */
@@ -770,6 +958,7 @@
 
 .va-player-cache-metarow {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -822,6 +1011,7 @@
 
 .va-player-cache-voice {
   flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

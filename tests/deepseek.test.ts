@@ -41,14 +41,15 @@ describe('deepseek endpoint 与请求体', () => {
     expect(deepseekTtsEndpoint('  ')).toBe('https://api.deepseek.com/v1/tools/tts');
   });
 
-  it('请求体使用 text / voice_id，格式为 wav', () => {
+  it('请求体使用 text / voice_id，格式为 wav 且关闭服务端 Markdown 过滤', () => {
     expect(buildDeepseekBody('你好', 'tide')).toEqual({
       text: '你好',
       voice_id: 'tide',
       format: 'wav',
-      filter_markdown: true,
+      filter_markdown: false,
     });
     expect(buildDeepseekBody('你好', '  ')).toMatchObject({ voice_id: 'stella' });
+    expect(deepseekProvider.cacheRevision).toBeTruthy();
   });
 });
 
@@ -86,7 +87,7 @@ describe('deepseekProvider', () => {
       text: '你好',
       voice_id: 'tide',
       format: 'wav',
-      filter_markdown: true,
+      filter_markdown: false,
     });
   });
 

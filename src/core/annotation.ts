@@ -1,6 +1,7 @@
 import type { MarkdownPostProcessorContext, Plugin } from 'obsidian';
 import {
   blockMatchScore,
+  shouldSkipInlineCode,
   splitLinesExact,
   type ReadingUnit,
   type UnitIndex,
@@ -18,86 +19,309 @@ import {
  *   与 buildUnits 的 occurrence 一致——重复句各自高亮，不受懒渲染/包装时机影响
  *   （音频缓存键仍只按文本算，与高亮位置无关）
  */
-export class NoteHighlighter {
-  private lastId: string | null = null;
+export interface PreviewSectionLike {
+  el?: HTMLElement;
+  lineStart?: number;
+  lineEnd?: number;
+  rendered?: boolean;
+}
 
-/** 高亮当前句；follow=true（跟读模式）时同时滚动到可视区。
- *  occurrence = 同 id 句子在文档中的第几个出现（0 起，源码顺序）。
- *  ctx = 该句前后单元的文本（可选）：提供时优先选前后块文本与之相符的 span，
- *  重复文本在 DOM span 不完整时也不会高亮错位。
- *  explicit = 用户刚点击的那个 span（可选）：命中时直接用它，不再反推——
- *  嵌套列表等结构里上下文反推可能失准，点击处必须精确高亮。 */
-setActive(
-  id: string | null,
-  follow = true,
-  occurrence = 0,
-  ctx?: HighlightContext,
-  explicit?: HTMLElement | null,
-): void {
-  this.lastId = id;
-  document.querySelectorAll('.va-sent.va-active').forEach((el) => el.removeClass('va-active'));
-  if (!id) return;
-  // 用户点击的那一处优先：仍连接在文档中且 id 一致就直接高亮
-  if (explicit && explicit.isConnected && explicit.dataset.va === id) {
-    explicit.addClass('va-active');
-    if (follow) explicit.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    return;
+export interface PreviewScrollTarget {
+  /** .markdown-preview-view（或其外层 .markdown-reading-view）容器 */
+  container: HTMLElement;
+  /** Obsidian MarkdownPreviewView.applyScroll(line) */
+  applyScroll?: (line: number) => void;
+  /** Obsidian MarkdownPreviewRenderer.sections（可选，用于精确按行号定位虚拟化区块） */
+  getSections?: () => readonly PreviewSectionLike[] | undefined;
+  /** 对刚挂载的区块/容器补做句子包装 */
+  ensureWrapped?: (scope: HTMLElement) => void;
+}
+
+export interface SetActiveOptions {
+  follow?: boolean;
+  occurrence?: number;
+  line?: number;
+  ctx?: HighlightContext;
+  explicit?: HTMLElement | null;
+  /** 限定到当前笔记对应的阅读视图容器；不传时回退扫描文档中可见 .markdown-preview-view */
+  targets?: PreviewScrollTarget[];
+  /** 点击定位时给目标句加一次短促闪烁反馈 */
+  flash?: boolean;
+}
+
+/** 元素是否处于可见布局中（排除隐藏标签页、编辑态下被 display:none 的阅读视图、折叠区）。 */
+export function isElementVisible(el: HTMLElement): boolean {
+  if (!el.isConnected) return false;
+  if (typeof el.checkVisibility === 'function') {
+    return el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true });
   }
-  // 每个阅读视图容器内取「文档序第 occurrence 个同 id span」：
-  // 文档序 = 源码行序，与 buildUnits 的 occurrence 天然对齐；多窗格各自命中正确的那一处
-  const find = (): HTMLElement[] => {
-    const out: HTMLElement[] = [];
-    for (const container of Array.from(document.querySelectorAll('.markdown-preview-view'))) {
-      const els = Array.from(
-        container.querySelectorAll<HTMLElement>(`.va-sent[data-va="${id}"]`),
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.style.display === 'none' || cur.hidden) return false;
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+function resolvePreviewScroller(container: HTMLElement): HTMLElement {
+  if (container.classList.contains('markdown-preview-view')) return container;
+  return container.querySelector<HTMLElement>('.markdown-preview-view') ?? container;
+}
+
+/** 将目标元素平滑滚到阅读视图容器中部（避免 scrollIntoView 连带滚动外层工作区或横向偏移）。 */
+function scrollElementToCenter(container: HTMLElement | null, el: HTMLElement): void {
+  if (
+    container &&
+    typeof container.scrollTo === 'function' &&
+    container.scrollHeight > container.clientHeight
+  ) {
+    const cRect = container.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    if (cRect.height > 0 && (eRect.height > 0 || eRect.width > 0)) {
+      const targetTop =
+        container.scrollTop +
+        (eRect.top - cRect.top) -
+        (container.clientHeight - eRect.height) / 2;
+      container.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+      return;
+    }
+  }
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+}
+
+function isSectionRendered(s: PreviewSectionLike): s is PreviewSectionLike & { el: HTMLElement } {
+  if (s.rendered === false) return false;
+  if (!s.el || !s.el.isConnected) return false;
+  return s.el.childElementCount > 0 || (s.el.textContent?.trim().length ?? 0) > 0;
+}
+
+const RETRY_DELAYS_MS = [80, 140, 220, 320, 450, 600];
+const FLASH_DURATION_MS = 900;
+
+export class NoteHighlighter {
+  private seq = 0;
+
+  /**
+   * 高亮当前句；follow=true（跟读或点击定位）时滚到可视区中部。
+   * - 优先在当前笔记可见的阅读视图容器内定位，避开隐藏标签页与编辑态下不可见的预览 DOM；
+   * - 若 Obsidian 虚拟渲染尚未挂载目标句所在区块，先触发 applyScroll(line) 拉起渲染，再补包装并高亮居中；
+   * - 即使某句因复杂语法（如公式/原始 HTML）未能生成 .va-sent，仍可按行号区块继续跟读不卡死。
+   */
+  setActive(id: string | null, opts: SetActiveOptions = {}): void {
+    const mySeq = ++this.seq;
+    document.querySelectorAll('.va-sent.va-active').forEach((el) => el.removeClass('va-active'));
+    document
+      .querySelectorAll('.va-sent.va-locate-flash')
+      .forEach((el) => el.removeClass('va-locate-flash'));
+    if (!id) return;
+
+    const follow = opts.follow ?? true;
+    const occurrence = opts.occurrence ?? 0;
+    const line = opts.line;
+    const ctx = opts.ctx;
+    const explicit = opts.explicit ?? null;
+    const flash = opts.flash === true;
+
+    const rawTargets: PreviewScrollTarget[] = opts.targets?.length
+      ? opts.targets.map((t) => ({ ...t, container: resolvePreviewScroller(t.container) }))
+      : Array.from(document.querySelectorAll<HTMLElement>('.markdown-preview-view')).map(
+          (container) => ({ container }),
+        );
+    const dedupTargets: PreviewScrollTarget[] = [];
+    const seenContainers = new Set<HTMLElement>();
+    for (const t of rawTargets) {
+      if (seenContainers.has(t.container)) continue;
+      seenContainers.add(t.container);
+      dedupTargets.push(t);
+    }
+    const visibleTargets = dedupTargets.filter((t) => isElementVisible(t.container));
+    const targets = visibleTargets.length ? visibleTargets : dedupTargets;
+
+    type ResolveResult =
+      | { kind: 'span'; el: HTMLElement }
+      | { kind: 'section-fallback'; el: HTMLElement }
+      | { kind: 'unrendered' }
+      | { kind: 'miss' };
+
+    const pickFromScope = (scope: HTMLElement, strictSingle: boolean): HTMLElement | undefined => {
+      const els = Array.from(scope.querySelectorAll<HTMLElement>(`.va-sent[data-va="${id}"]`)).filter(
+        isElementVisible,
       );
-      const hit = ctx ? pickSpanByContext(els, ctx) : undefined;
-      if (hit) out.push(hit);
-      else if (els[occurrence]) out.push(els[occurrence]);
+      if (!els.length) return undefined;
+      if (els.length === 1 && !strictSingle) return els[0];
+      if (ctx) {
+        const hit = pickSpanByContext(els, ctx, els.length === 1 ? 3 : 6);
+        if (hit) return hit;
+      }
+      return els[occurrence] ?? (!strictSingle ? els[0] : undefined);
+    };
+
+    const resolveInTarget = (target: PreviewScrollTarget): ResolveResult => {
+      if (
+        explicit &&
+        explicit.isConnected &&
+        explicit.dataset.va === id &&
+        target.container.contains(explicit) &&
+        isElementVisible(explicit)
+      ) {
+        return { kind: 'span', el: explicit };
+      }
+
+      const sections = line !== undefined ? target.getSections?.() : undefined;
+      if (line !== undefined && Array.isArray(sections) && sections.length > 0) {
+        const exact = sections.filter(
+          (s) =>
+            typeof s.lineStart === 'number' &&
+            typeof s.lineEnd === 'number' &&
+            s.lineStart <= line &&
+            line <= s.lineEnd,
+        );
+        if (exact.length > 0) {
+          const renderedExact = exact.filter(isSectionRendered);
+          if (!renderedExact.length) {
+            return { kind: 'unrendered' };
+          }
+          for (const sec of renderedExact) {
+            let hit = pickFromScope(sec.el, false);
+            if (!hit && target.ensureWrapped) {
+              target.ensureWrapped(sec.el);
+              hit = pickFromScope(sec.el, false);
+            }
+            if (hit) return { kind: 'span', el: hit };
+          }
+          // 行号刚好贴近相邻区块边界（如引用/列表包裹差一行）时补查紧邻已渲染区块
+          const nearby = sections.filter(
+            (s) =>
+              !exact.includes(s) &&
+              typeof s.lineStart === 'number' &&
+              typeof s.lineEnd === 'number' &&
+              s.lineStart <= line + 1 &&
+              s.lineEnd >= line - 1 &&
+              isSectionRendered(s),
+          );
+          for (const sec of nearby) {
+            if (!sec.el) continue;
+            let hit = pickFromScope(sec.el, false);
+            if (!hit && target.ensureWrapped) {
+              target.ensureWrapped(sec.el);
+              hit = pickFromScope(sec.el, false);
+            }
+            if (hit) return { kind: 'span', el: hit };
+          }
+          const fallbackEl = renderedExact.find((s) => isElementVisible(s.el))?.el;
+          if (fallbackEl) return { kind: 'section-fallback', el: fallbackEl };
+        }
+      }
+
+      let hit = pickFromScope(target.container, true);
+      if (!hit && target.ensureWrapped) {
+        target.ensureWrapped(target.container);
+        hit = pickFromScope(target.container, true);
+      }
+      if (hit) return { kind: 'span', el: hit };
+      return { kind: 'miss' };
+    };
+
+    const applyHighlight = (target: PreviewScrollTarget, el: HTMLElement, shouldScroll: boolean) => {
+      el.addClass('va-active');
+      if (flash) {
+        el.addClass('va-locate-flash');
+        window.setTimeout(() => {
+          if (el.isConnected) el.removeClass('va-locate-flash');
+        }, FLASH_DURATION_MS);
+      }
+      if (shouldScroll) scrollElementToCenter(target.container, el);
+    };
+
+    // 存底：未传入 targets 且文档中无 .markdown-preview-view（如测试环境）
+    if (!targets.length) {
+      const els = Array.from(document.querySelectorAll<HTMLElement>(`.va-sent[data-va="${id}"]`)).filter(
+        isElementVisible,
+      );
+      const hit = (ctx ? pickSpanByContext(els, ctx, els.length === 1 ? 3 : 6) : undefined) ?? els[occurrence];
+      if (hit) {
+        hit.addClass('va-active');
+        if (follow) scrollElementToCenter(null, hit);
+      }
+      return;
     }
-    // 存底：容器外的 span（如 live preview）按文档序取第 occurrence 个
-    if (!out.length) {
-      const els = Array.from(document.querySelectorAll<HTMLElement>(`.va-sent[data-va="${id}"]`));
-      const hit = ctx ? pickSpanByContext(els, ctx) : undefined;
-      if (hit) out.push(hit);
-      else if (els[occurrence]) out.push(els[occurrence]);
+
+    const pendingTargets: PreviewScrollTarget[] = [];
+
+    for (const target of targets) {
+      const res = resolveInTarget(target);
+      if (res.kind === 'span') {
+        applyHighlight(target, res.el, follow);
+      } else if (res.kind === 'section-fallback') {
+        if (follow) scrollElementToCenter(target.container, res.el);
+      } else {
+        // 虚拟滚动未渲染或尚未包装：若开启跟读/定位，立即通过 applyScroll(line) 拉起目标区块渲染
+        if (follow && line !== undefined && target.applyScroll) {
+          target.applyScroll(line);
+        }
+        pendingTargets.push(target);
+      }
     }
-    return out;
-  };
-  const found = find();
-  if (found.length) {
-    found.forEach((el) => el.addClass('va-active'));
-    if (follow) found[0].scrollIntoView({ block: 'center', behavior: 'smooth' });
-    return;
+
+    if (!pendingTargets.length) return;
+
+    let attempt = 0;
+    const retry = () => {
+      if (this.seq !== mySeq || attempt >= RETRY_DELAYS_MS.length) return;
+      attempt++;
+      const stillPending: PreviewScrollTarget[] = [];
+      for (const target of pendingTargets) {
+        if (!target.container.isConnected) continue;
+        const res = resolveInTarget(target);
+        if (res.kind === 'span') {
+          applyHighlight(target, res.el, follow);
+        } else if (res.kind === 'section-fallback') {
+          if (follow) scrollElementToCenter(target.container, res.el);
+        } else {
+          stillPending.push(target);
+        }
+      }
+      pendingTargets.length = 0;
+      pendingTargets.push(...stillPending);
+      if (pendingTargets.length && attempt < RETRY_DELAYS_MS.length) {
+        window.setTimeout(retry, RETRY_DELAYS_MS[attempt]);
+      }
+    };
+    window.setTimeout(retry, RETRY_DELAYS_MS[0]);
   }
-  // 阅读视图懒渲染：目标句所在区块可能尚未渲染，滚动触发渲染后重试
-  let tries = 0;
-  const retry = () => {
-    if (this.lastId !== id || ++tries > 6) return;
-    const again = find();
-    if (again.length) {
-      again.forEach((el) => el.addClass('va-active'));
-      if (follow) again[0].scrollIntoView({ block: 'center', behavior: 'smooth' });
-    } else {
-      window.setTimeout(retry, 350);
-    }
-  };
-  window.setTimeout(retry, 350);
 }
-}
+
+const BLOCK_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, td, th, pre';
 
 /**
- * 取 span 所在内容块的前后各三个兄弟块文本（重复句的上下文定位用，由近到远）。
- * 块 = 最近的 p/h/li/td/th/pre 祖先；块文本可能跨多个单元，由匹配侧做结尾/包含比对。
- * 注意：Obsidian 阅读视图会把块包进 section 容器（块在容器内可能没有兄弟），
- * 此时向上跳到容器层继续找兄弟，否则会拿到空上下文。
+ * 取 span 前后的上下文文本（重复句定位用，由近到远）：
+ * - 先收同一内容块内的相邻 .va-sent 句（多句段落里的重复句也能精确命中）；
+ * - 再补前后各最多 3 个兄弟块文本（块在 section 容器内无兄弟时向上跳层）。
  */
 export function neighborTexts(el: HTMLElement): { prevBlocks: string[]; nextBlocks: string[] } {
-  const block = el.closest('p, h1, h2, h3, h4, h5, h6, li, td, th, pre');
+  const block = el.closest(BLOCK_SELECTOR);
   if (!block) return { prevBlocks: [], nextBlocks: [] };
+  const inBlock = Array.from(block.querySelectorAll<HTMLElement>('.va-sent[data-va]')).filter(
+    (s) => s.closest(BLOCK_SELECTOR) === block,
+  );
+  const idx = inBlock.indexOf(el);
+  const prevInBlock: string[] = [];
+  const nextInBlock: string[] = [];
+  if (idx >= 0) {
+    for (let k = idx - 1; k >= Math.max(0, idx - 3); k--) {
+      const txt = inBlock[k].textContent ?? '';
+      if (txt.trim()) prevInBlock.push(txt);
+    }
+    for (let k = idx + 1; k <= Math.min(inBlock.length - 1, idx + 3); k++) {
+      const txt = inBlock[k].textContent ?? '';
+      if (txt.trim()) nextInBlock.push(txt);
+    }
+  }
   return {
-    prevBlocks: collectSiblingTexts(block, 'prev'),
-    nextBlocks: collectSiblingTexts(block, 'next'),
+    prevBlocks: [...prevInBlock, ...collectSiblingTexts(block, 'prev')],
+    nextBlocks: [...nextInBlock, ...collectSiblingTexts(block, 'next')],
   };
 }
 
@@ -141,6 +365,7 @@ export interface HighlightContext {
 function pickSpanByContext(
   els: HTMLElement[],
   ctx: HighlightContext,
+  minScore = 6,
 ): HTMLElement | undefined {
   let best: HTMLElement | undefined;
   let bestScore = 0;
@@ -157,7 +382,7 @@ function pickSpanByContext(
       bestScore = score;
     }
   }
-  return bestScore >= 6 ? best : undefined;
+  return bestScore >= minScore ? best : undefined;
 }
 
 export function registerAnnotationPostProcessor(
@@ -207,8 +432,9 @@ export function registerAnnotationPostProcessor(
   });
 }
 
-/** 主动扫描所有打开的阅读视图做句子包装（不依赖后处理器语义），返回本次包装数量。 */
-export function wrapAllReadingViews(
+/** 对指定阅读视图容器（或单个刚渲染的 section）补做句子包装，返回本次包装数量。 */
+export function wrapReadingViewContainer(
+  container: HTMLElement,
   getIndex: () => UnitIndex | null,
   isReadCodeActive: () => boolean = () => false,
   isReadTablesActive: () => boolean = () => false,
@@ -218,30 +444,55 @@ export function wrapAllReadingViews(
   const selector = includeTables
     ? 'p, h1, h2, h3, h4, h5, h6, li, td, th, .callout-title-inner'
     : 'p, h1, h2, h3, h4, h5, h6, li, .callout-title-inner';
-  for (const container of Array.from(document.querySelectorAll('.markdown-preview-view'))) {
-    for (const node of Array.from(container.querySelectorAll(selector))) {
-      const t = node as HTMLElement;
-      if (t.hasClass('va-done')) continue;
+  const targets: HTMLElement[] = [];
+  if (
+    /^(P|H[1-6]|LI)$/.test(container.tagName) ||
+    (includeTables && /^(TD|TH)$/.test(container.tagName)) ||
+    container.hasClass('callout-title-inner')
+  ) {
+    targets.push(container);
+  }
+  for (const node of Array.from(container.querySelectorAll(selector))) {
+    targets.push(node as HTMLElement);
+  }
+  for (const t of targets) {
+    if (t.hasClass('va-done')) continue;
+    try {
+      const before = t.querySelectorAll('.va-sent').length;
+      wrapParagraph(t, getIndex, isReadCodeActive());
+      if (t.querySelectorAll('.va-sent').length > before || t.hasClass('va-done')) count++;
+    } catch (e) {
+      console.warn('[voice-aloud] wrap failed', e);
+    }
+  }
+  if (isReadCodeActive()) {
+    const pres: HTMLElement[] = [];
+    if (container.tagName === 'PRE') pres.push(container);
+    for (const node of Array.from(container.querySelectorAll('pre'))) {
+      pres.push(node as HTMLElement);
+    }
+    for (const p of pres) {
+      if (p.hasClass('va-done')) continue;
       try {
-        const before = t.querySelectorAll('.va-sent').length;
-        wrapParagraph(t, getIndex, isReadCodeActive());
-        if (t.querySelectorAll('.va-sent').length > before || t.hasClass('va-done')) count++;
+        wrapCodeBlock(p, getIndex);
+        count++;
       } catch (e) {
-        console.warn('[voice-aloud] wrap failed', e);
+        console.warn('[voice-aloud] wrap code failed', e);
       }
     }
-    if (isReadCodeActive()) {
-      for (const node of Array.from(container.querySelectorAll('pre'))) {
-        const p = node as HTMLElement;
-        if (p.hasClass('va-done')) continue;
-        try {
-          wrapCodeBlock(p, getIndex);
-          count++;
-        } catch (e) {
-          console.warn('[voice-aloud] wrap code failed', e);
-        }
-      }
-    }
+  }
+  return count;
+}
+
+/** 主动扫描所有打开的阅读视图做句子包装（不依赖后处理器语义），返回本次包装数量。 */
+export function wrapAllReadingViews(
+  getIndex: () => UnitIndex | null,
+  isReadCodeActive: () => boolean = () => false,
+  isReadTablesActive: () => boolean = () => false,
+): number {
+  let count = 0;
+  for (const container of Array.from(document.querySelectorAll<HTMLElement>('.markdown-preview-view'))) {
+    count += wrapReadingViewContainer(container, getIndex, isReadCodeActive, isReadTablesActive);
   }
   return count;
 }
@@ -264,20 +515,41 @@ const LI_SKIP_TAGS = new Set([
   'INPUT',
 ]);
 
+function isSkippedUiNode(node: Node): boolean {
+  if (node.nodeType !== 1) return false;
+  const el = node as HTMLElement;
+  return (
+    el.classList.contains('collapse-indicator') ||
+    el.classList.contains('heading-collapse-indicator') ||
+    el.classList.contains('list-bullet')
+  );
+}
+
+function isSkippedInlineCodeNode(node: Node, skipPhoneticCode: boolean): boolean {
+  if (!skipPhoneticCode || node.nodeType !== 1) return false;
+  const el = node as HTMLElement;
+  return el.tagName === 'CODE' && shouldSkipInlineCode(el.textContent ?? '', false);
+}
+
 /**
  * 元素的有效文本：句子切分与偏移计算共用同一套规则。
- * skipCode 时递归剔除行内代码——**嵌套在 strong/em/a 里的 CODE 也要剔除**：
- * 若只排除直接子 CODE，`Hello **`ABCDE`** world! Next sentence!` 的文本会多出
- * ABCDE（长度 +5），而偏移按不含 CODE 的长度累加，两处错位会把后续普通句子切短。
+ * - <br> 映射为 \n，与解析侧按行切句对齐（Obsidian 默认关闭严格换行时软换行渲染为 <br>）；
+ * - Obsidian 注入的折叠箭头/列表圆点等 UI 装饰节点不计入文本；
+ * - skipCode（阅读代码关闭）时仅递归剔除音标类行内代码（与 sentences.ts 共用 shouldSkipInlineCode），
+ *   普通行内数字/单词照常保留；嵌套在 strong/em/a 里的音标 CODE 同样剔除，避免偏移错位截断后续句子。
  * 点读定位（main.ts）也用它从 span 取文本，保证与单元文本同一口径。
  */
 export function effectiveText(node: Node, skipCode: boolean): string {
   if (node.nodeType === 3) return node.textContent || '';
   if (node.nodeType !== 1) return '';
   const el = node as HTMLElement;
-  if (skipCode && el.tagName === 'CODE') return '';
+  if (el.tagName === 'BR') return '\n';
+  if (isSkippedUiNode(el)) return '';
+  if (isSkippedInlineCodeNode(el, skipCode)) return '';
   let out = '';
-  for (const child of Array.from(el.childNodes)) out += effectiveText(child, skipCode);
+  for (const child of Array.from(el.childNodes)) {
+    out += effectiveText(child, skipCode);
+  }
   return out;
 }
 
@@ -290,14 +562,15 @@ function wrapParagraph(
   const index = getIndex();
   if (!index) return;
   const isListItem = p.tagName === 'LI';
-  // 阅读代码关闭时不朗读行内代码（如词表单词后的注音）：整段剔除其文本，与解析侧一致
+  // 阅读代码关闭时不朗读音标类行内代码（如词表单词后的注音），普通行内数字/单词默认保留，与解析侧一致
   const skipCode = !keepInlineCode;
   const childNodes = Array.from(p.childNodes);
   const joinSentence = (n: Node): boolean => {
-    if (skipCode && n.nodeType === 1 && (n as HTMLElement).tagName === 'CODE') return false;
+    if (isSkippedUiNode(n)) return false;
+    if (isSkippedInlineCodeNode(n, skipCode)) return false;
     return !isListItem || n.nodeType !== 1 || !LI_SKIP_TAGS.has((n as HTMLElement).tagName);
   };
-  // 阅读代码关闭时行内代码整段剔除（含嵌套），与解析侧口径一致；见 effectiveText
+  // 阅读代码关闭时音标行内代码整段剔除（含嵌套），与解析侧口径一致；见 effectiveText
   const effText = (node: Node): string => effectiveText(node, skipCode);
   const text = childNodes.filter(joinSentence).map(effText).join('');
   if (!text.trim()) return;
@@ -318,7 +591,7 @@ function wrapParagraph(
   if (id0) span.dataset.va = id0;
 
   const finishSentence = () => {
-    frag.appendChild(span);
+    if (span.childNodes.length > 0) frag.appendChild(span);
     si++;
     if (si < pieces.length) {
       span = document.createElement('span');
@@ -328,16 +601,28 @@ function wrapParagraph(
     }
   };
 
-  // 元素的有效文本长度（与切分文本用同一个 effText：阅读代码关闭时行内代码不计入）
+  // 元素的有效文本长度（与切分文本用同一个 effText：跳过的音标行内代码不计入）
   const effLen = (node: Node): number => effText(node).length;
   const walk = (node: Node): void => {
-    if (skipCode && node.nodeType === 1 && (node as HTMLElement).tagName === 'CODE') {
-      // 行内代码不朗读：保留在 DOM 里（视觉不变），但不计入句子文本/偏移
+    if (isSkippedInlineCodeNode(node, skipCode)) {
+      // 音标行内代码不朗读：保留在 DOM 里（视觉不变），但不计入句子文本/偏移
       span.appendChild(node);
       return;
     }
     if (si >= pieces.length) {
       span.appendChild(node);
+      return;
+    }
+    if (node.nodeType === 1 && (node as HTMLElement).tagName === 'BR') {
+      // 软换行 <br> 在 pieces 里占 1 个 '\n'：放在句 span 之外保留原有换行，且同步推进偏移
+      offset += 1;
+      if (offset >= pieces[si].length && pieces[si].length > 0) {
+        finishSentence();
+        frag.appendChild(node);
+        offset = 0;
+      } else {
+        span.appendChild(node);
+      }
       return;
     }
     if (node.nodeType === 3) {
@@ -377,18 +662,18 @@ function wrapParagraph(
   };
 
   for (const child of childNodes) {
-    // 行内代码（如词表单词后的注音）：阅读代码关闭时不朗读，但必须留在原位置——
+    // 音标行内代码（如词表单词后的注音）：阅读代码关闭时不朗读，但必须留在原位置——
     // 放进当前句 span（不计入偏移），否则会跑到句子前面/后面，破坏原有显示顺序
-    if (skipCode && child.nodeType === 1 && (child as HTMLElement).tagName === 'CODE') {
+    if (isSkippedInlineCodeNode(child, skipCode)) {
       span.appendChild(child);
       continue;
     }
     if (joinSentence(child)) walk(child);
     else frag.appendChild(child);
   }
-  // 收尾：补最后未闭合的 span（无句界标点的段落尾）
-  if (si < pieces.length || span.textContent !== null) {
-    if (span.childNodes.length > 0 || si < pieces.length) frag.appendChild(span);
+  // 收尾：补最后未闭合的 span（无句界标点的段落尾）；已插入 frag 的 span 不重复移动
+  if (!span.parentNode && span.childNodes.length > 0) {
+    frag.appendChild(span);
   }
   p.replaceChildren(frag);
   p.addClass('va-done');

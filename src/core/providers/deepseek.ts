@@ -27,17 +27,20 @@ export function deepseekTtsEndpoint(baseUrl?: string): string {
   return `${trimBaseUrl(baseUrl?.trim() || DEEPSEEK_DEFAULT_BASE)}/v1/tools/tts`;
 }
 
+/** 请求体形态版本：关闭服务端 filter_markdown 后旧缓存自动失效，避免继续播放曾被误滤的音频。 */
+const DEEPSEEK_BODY_REVISION = 'raw-text-v2';
+
 /**
  * 整段合成请求体。
- * filter_markdown 打开：正文进供应商前已经去掉大部分 Markdown，标题没有走那一步，
- * 交给接口去掉标题里残留的标记。语种不传，接口按文本识别。
+ * 正文与标题在进入供应商前已由 sentences.ts 清洗完 Markdown，
+ * 关闭 filter_markdown，避免服务端把正文中的 $、_、[] 等符号及邻近数字/单词误过滤。
  */
 export function buildDeepseekBody(text: string, voice: string): Record<string, unknown> {
   return {
     text,
     voice_id: voice.trim() || 'stella',
     format: 'wav',
-    filter_markdown: true,
+    filter_markdown: false,
   };
 }
 
@@ -57,6 +60,7 @@ function errorMessage(status: number, text?: string): string {
 export const deepseekProvider: TtsProvider = {
   id: 'deepseek-tts',
   name: 'DeepSeek TTS',
+  cacheRevision: DEEPSEEK_BODY_REVISION,
   voiceLabels: DEEPSEEK_VOICE_LABELS,
   capabilities: { cacheable: true, pregeneratable: true, voiceList: false, direct: false },
   defaults: () => ({
