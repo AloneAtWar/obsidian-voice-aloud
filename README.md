@@ -36,6 +36,11 @@
 
 ## 安装
 
+### 从 Obsidian 社区插件市场（推荐）
+
+1. 在 Obsidian 中打开 **设置 → 第三方插件 → 社区插件市场 → 浏览**
+2. 搜索 **Voice Aloud** 并点击安装、启用（也可直接访问 [Obsidian 社区插件页](https://community.obsidian.md/plugins/voice-aloud)）
+
 ### 从 GitHub Releases
 
 1. 从 [Releases](../../releases) 下载 `main.js`、`manifest.json`、`styles.css`
@@ -51,7 +56,7 @@
 
 ### 通过 BRAT
 
-把本仓库地址加入 [BRAT](https://github.com/TfTHacker/obsidian42-brat)，即可安装并跟踪后续版本。
+如果想抢先体验未正式发布的版本，把本仓库地址加入 [BRAT](https://github.com/TfTHacker/obsidian42-brat) 即可安装并跟踪后续版本。
 
 ## Azure 音色清单
 
@@ -98,7 +103,7 @@ npm run dev        # watch 模式构建
 npm run build      # 生产构建（minify）
 npm run lint       # ESLint
 npm run typecheck  # TypeScript 严格类型检查
-npm test           # Vitest 单元测试（209 项）
+npm test           # Vitest 单元测试（242 项）
 npm run verify:release  # 发布就绪检查：manifest / versions / 构建产物 / release 资产（BRAT 与商店的硬性要求）
 ```
 
@@ -146,7 +151,11 @@ Voice Aloud is a text-to-speech plugin that reads your Obsidian notes aloud sent
 - **Pregeneration queue** — batch-synthesize notes in the background: enqueue via file/folder context menu or command, watch overall and per-note progress in a dedicated view, with start/pause/cancel/reorder/retry controls. The queue persists across restarts and resumes automatically; per-account concurrency caps plus a shared global cap for local-TTS accounts; playback always takes priority over queue work.
 - **Multiple providers** — OpenAI-compatible endpoints (including self-hosted), a dedicated Qwen3-TTS adapter, Azure TTS (SSML with mixed-language `<lang>` spans for multilingual and HD voices, selectable output bitrate, editable voice catalog), Xiaomi MiMo TTS, DeepSeek TTS (stella / tide, WAV), and the built-in system voice as an offline fallback.
 
-Install: download `main.js`, `manifest.json` and `styles.css` from [Releases](../../releases) into `.obsidian/plugins/voice-aloud/`, or add this repository to [BRAT](https://github.com/TfTHacker/obsidian42-brat).
+Install directly from **Obsidian Community Plugins** (search `Voice Aloud` or visit the [community listing](https://community.obsidian.md/plugins/voice-aloud)). For manual or pre-release installs, download `main.js`, `manifest.json` and `styles.css` from [Releases](../../releases) into `.obsidian/plugins/voice-aloud/`, or add this repository to [BRAT](https://github.com/TfTHacker/obsidian42-brat).
+
+## 参与贡献 / Contributing
+
+欢迎提交 Issue 或 Pull Request，开发规范与提交流程请见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
 ## License
 
