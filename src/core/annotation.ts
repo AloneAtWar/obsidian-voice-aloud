@@ -170,7 +170,7 @@ export class NoteHighlighter {
       }
 
       const sections = line !== undefined ? target.getSections?.() : undefined;
-      if (line !== undefined && Array.isArray(sections) && sections.length > 0) {
+      if (line !== undefined && sections && sections.length > 0) {
         const exact = sections.filter(
           (s) =>
             typeof s.lineStart === 'number' &&
@@ -420,7 +420,7 @@ export function registerAnnotationPostProcessor(
     if (isReadCodeActive()) {
       const pres: HTMLElement[] = [];
       if (el.tagName === 'PRE') pres.push(el);
-      for (const node of Array.from(el.querySelectorAll('pre'))) pres.push(node as HTMLElement);
+      for (const node of Array.from(el.querySelectorAll('pre'))) pres.push(node);
       for (const p of pres) {
         try {
           wrapCodeBlock(p, getIndex);
@@ -469,7 +469,7 @@ export function wrapReadingViewContainer(
     const pres: HTMLElement[] = [];
     if (container.tagName === 'PRE') pres.push(container);
     for (const node of Array.from(container.querySelectorAll('pre'))) {
-      pres.push(node as HTMLElement);
+      pres.push(node);
     }
     for (const p of pres) {
       if (p.hasClass('va-done')) continue;

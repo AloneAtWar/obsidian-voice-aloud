@@ -384,15 +384,18 @@ export class PlayerPanelView extends ItemView {
   private observePanelSize(root: HTMLElement): void {
     const viewport = this.contentEl;
     const windowRoot = viewport.ownerDocument.documentElement;
+    let hasMaxWidth = false;
     const fit = (): void => {
       // 窗口缩窄时，Obsidian 可能保留侧栏的旧宽度让内容超出右缘；仅在确实越界时收敛，
       // 避免标签页隐藏/折叠时把 maxWidth 锁成 0。宽度适配交由 CSS 容器查询自然平铺与收紧。
       const rect = viewport.getBoundingClientRect();
       const visibleWidth = Math.floor(windowRoot.clientWidth - Math.max(0, rect.left));
       if (rect.width > 0 && rect.right > windowRoot.clientWidth + 1 && visibleWidth >= 140) {
-        viewport.style.maxWidth = `${visibleWidth}px`;
-      } else if (viewport.style.maxWidth) {
-        viewport.style.maxWidth = '';
+        viewport.setCssStyles({ maxWidth: `${visibleWidth}px` });
+        hasMaxWidth = true;
+      } else if (hasMaxWidth) {
+        viewport.setCssStyles({ maxWidth: '' });
+        hasMaxWidth = false;
       }
 
       const h = viewport.clientHeight;
