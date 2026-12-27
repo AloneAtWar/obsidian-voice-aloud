@@ -4,10 +4,12 @@ import {
   effectiveText,
   neighborTexts,
   NoteHighlighter,
+  registerAnnotationPostProcessor,
   wrapAllReadingViews,
   wrapReadingViewContainer,
   type PreviewSectionLike,
 } from '../src/core/annotation';
+import type { MarkdownPostProcessorContext, Plugin } from 'obsidian';
 import { buildUnits, UnitIndex, type ReadingUnit } from '../src/core/sentences';
 
 /**
@@ -332,5 +334,138 @@ describe('NoteHighlighter 跟读与虚拟化滚动', () => {
       ],
     });
     expect(scrollSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('带标点或超 80 字的标题整行匹配不失配，任务列表前导空格与 80 字行尾换行不偏移', async () => {
+    const line80 = '测'.repeat(80);
+    const md = [
+      '## What is `AI`? How does it work!',
+      '',
+      `${line80}`,
+      '第二行。',
+      '',
+      `- [x] ${line80}`,
+      '',
+      '带脚注[^1]和嵌入 ![[pic.png]] 的句子。',
+    ].join('\n');
+    const units = await buildUnits(md);
+    const root = render(
+      '<h2><div class="heading-collapse-indicator collapse-indicator"></div>What is <code>AI</code>? How does it work!</h2>' +
+        `<p>${line80}<br>第二行。</p>` +
+        `<ul><li><input type="checkbox"> ${line80}</li></ul>` +
+        '<p>带脚注<sup class="footnote-ref"><a href="#fn-1">1</a></sup>和嵌入 <span class="internal-embed">pic.png</span> 的句子。</p>',
+    );
+    wrapAllReadingViews(() => new UnitIndex(units));
+
+    const h2Span = root.querySelector<HTMLElement>('h2 > .va-sent');
+    expect(h2Span?.dataset.va).toBe(units[0].id);
+
+    const pSpans = Array.from(root.querySelectorAll<HTMLElement>('p > .va-sent'));
+    expect(pSpans[0]?.dataset.va).toBe(units[1].id);
+    expect(pSpans[1]?.dataset.va).toBe(units[2].id);
+
+    const liSpan = root.querySelector<HTMLElement>('li > .va-sent');
+    expect(liSpan?.dataset.va).toBe(units[3].id);
+
+    // 脚注与嵌入保留在 DOM 原位，且整句正常命中 data-va
+    expect(pSpans[2]?.dataset.va).toBe(units[4].id);
+    expect(pSpans[2]?.querySelector('sup.footnote-ref')).not.toBeNull();
+    expect(pSpans[2]?.querySelector('span.internal-embed')).not.toBeNull();
+  });
+
+  it('行号略偏（±2 行）时不在 section-fallback 提前短路，仍能找到并高亮目标句', async () => {
+    const md = ['第一段。', '', '目标句。'].join('\n');
+    const units = await buildUnits(md);
+    const index = new UnitIndex(units);
+    document.body.innerHTML =
+      '<div class="markdown-preview-view">' +
+      '<div id="sec0"><p>第一段。</p></div>' +
+      '<div id="sec4"><p>目标句。</p></div>' +
+      '</div>';
+    const container = document.querySelector<HTMLElement>('.markdown-preview-view')!;
+    const sec0 = document.getElementById('sec0')!;
+    const sec4 = document.getElementById('sec4')!;
+    wrapReadingViewContainer(container, () => index);
+
+    const sections: PreviewSectionLike[] = [
+      { el: sec0, lineStart: 0, lineEnd: 2, rendered: true },
+      { el: sec4, lineStart: 4, lineEnd: 4, rendered: true },
+    ];
+
+    const hl = new NoteHighlighter();
+    hl.setActive(units[1].id, {
+      follow: true,
+      occurrence: units[1].occurrence,
+      line: 2, // 落在 sec0，但目标 span 实际在距离 2 行的 sec4
+      targets: [{ container, getSections: () => sections }],
+    });
+    expect(sec4.querySelector('.va-sent.va-active')).not.toBeNull();
+  });
+
+  it('长文档虚拟滚动卸载靠前重复句时（occurrence 越界），按目标区块行距仍能高亮当前句', async () => {
+    const md = ['总结。', '', '甲段。', '', '总结。', '', '乙段。', '', '总结。'].join('\n');
+    const units = await buildUnits(md);
+    const targetUnit = units[4]; // 第 3 次「总结。」(occurrence = 2, line = 8)
+    expect(targetUnit.occurrence).toBe(2);
+    const index = new UnitIndex(units);
+
+    // 模拟前两处「总结。」已被虚拟滚动卸载，DOM 中仅剩第 8 行这一处（els.length = 1）
+    document.body.innerHTML =
+      '<div class="markdown-preview-view"><div id="sec8"><p>总结。</p></div></div>';
+    const container = document.querySelector<HTMLElement>('.markdown-preview-view')!;
+    const sec8 = document.getElementById('sec8')!;
+    wrapReadingViewContainer(container, () => index);
+
+    const sections: PreviewSectionLike[] = [{ el: sec8, lineStart: 6, lineEnd: 7, rendered: true }];
+    const hl = new NoteHighlighter();
+    hl.setActive(targetUnit.id, {
+      follow: false,
+      occurrence: targetUnit.occurrence,
+      line: targetUnit.line,
+      targets: [{ container, getSections: () => sections }],
+    });
+    expect(sec8.querySelector('.va-sent.va-active')).not.toBeNull();
+  });
+
+  it('后处理器包装出当前激活句所在的新渲染区块时，触发补同步高亮回调', async () => {
+    vi.useFakeTimers();
+    try {
+      const units = await buildUnits('第一句。\n\n懒加载句。');
+      const index = new UnitIndex(units);
+      let registered: ((el: HTMLElement, ctx: MarkdownPostProcessorContext) => void) | null = null;
+      const fakePlugin = {
+        registerMarkdownPostProcessor: (
+          cb: (el: HTMLElement, ctx: MarkdownPostProcessorContext) => void,
+        ) => {
+          registered = cb;
+        },
+      } as unknown as Plugin;
+
+      const onActiveSpanMounted = vi.fn();
+      registerAnnotationPostProcessor(
+        fakePlugin,
+        () => index,
+        () => false,
+        () => false,
+        {
+          getActiveId: () => units[1].id,
+          onActiveSpanMounted,
+        },
+      );
+
+      const p1 = document.createElement('p');
+      p1.textContent = '第一句。';
+      registered!(p1, {} as MarkdownPostProcessorContext);
+      vi.runAllTimers();
+      expect(onActiveSpanMounted).not.toHaveBeenCalled();
+
+      const p2 = document.createElement('p');
+      p2.textContent = '懒加载句。';
+      registered!(p2, {} as MarkdownPostProcessorContext);
+      vi.runAllTimers();
+      expect(onActiveSpanMounted).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

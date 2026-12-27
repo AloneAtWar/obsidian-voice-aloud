@@ -334,12 +334,28 @@ export default class VoiceAloudPlugin extends Plugin {
 
     this.addSettingTab(new VoiceAloudSettingTab(this.app, this));
 
-    // 正文（阅读视图）句子标注 + 播放高亮（跟读模式开启时随读滚动）
+    // 正文（阅读视图）句子标注 + 播放高亮（跟读模式开启时随读滚动；虚拟化区块懒挂载后自动补高亮）
     registerAnnotationPostProcessor(
       this,
       () => this.unitIndex,
       () => this.settings.readCodeBlocks,
       () => this.settings.readTables,
+      {
+        getActiveId: () => this.player.currentUnit()?.id ?? null,
+        onActiveSpanMounted: () => {
+          const unit = this.player.currentUnit();
+          if (!unit) return;
+          const activeEls = Array.from(
+            document.querySelectorAll<HTMLElement>(`.va-sent.va-active[data-va="${unit.id}"]`),
+          );
+          if (activeEls.some(isElementVisible)) return;
+          this.syncCurrentHighlight({
+            follow: false,
+            flash: false,
+            moveCursorInSource: false,
+          });
+        },
+      },
     );
     this.player.onCurrent(() => this.highlightCurrent());
     // 播放启停 → 通知队列（'pause' 行为下恢复派发；'yield' 下无影响）
@@ -577,6 +593,8 @@ export default class VoiceAloudPlugin extends Plugin {
     const prevPath = this.activeFile?.path ?? null;
     const sameFile = prevPath !== null && prevPath === (file?.path ?? null);
     this.activeFile = file;
+    // 切换到不同笔记时先清空旧索引，避免异步读盘期间后处理器用上一篇笔记的索引误标 va-done
+    if (!sameFile) this.unitIndex = null;
     let md: string | null = null;
     if (file && file.extension === 'md') {
       try {

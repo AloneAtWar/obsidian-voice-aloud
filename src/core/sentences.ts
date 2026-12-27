@@ -126,7 +126,7 @@ export function splitParagraphExact(text: string): string[] {
     const seg = m[0];
     buf += seg;
     flushEnglish();
-    if (/[。！？!?；;][)\]}"'’”»]*\s*$/.test(seg)) {
+    if (/[。！？!?；;][)\]}"'’”»「」]*\s*$/.test(seg)) {
       push();
       continue;
     }
@@ -143,29 +143,36 @@ export function splitParagraphExact(text: string): string[] {
 
 /**
  * 按「软换行 + 句界标点」精确切分（片段拼接 == 原文）。
- * 渲染后的段落文本里，源码连续行以 \n 分隔（软换行）；解析侧按行切句，
- * 标注侧必须同样把 \n 当作切分点，两侧句子才能一一对齐——
- * 否则多行段落（如英文信件 4 行连写）里的句子拿不到 span（无高亮），
- * 而「每行一个单词」的词表也会被合并成超长句。
+ * 渲染后的段落文本里，源码连续行以 \n 分隔（软换行）；解析侧按行先 trim 再切句，
+ * 标注侧必须同样先剥每行首尾空白与 \n 后再调 splitParagraphExact，再把首尾空白与 \n
+ * 拼回首尾片段——否则行尾 \n 或任务列表/缩进前导空格会让 80 字切分点偏移 1~2 字符，
+ * 导致两侧句子失配无高亮。
  */
 export function splitLinesExact(text: string): string[] {
-  if (!text.includes('\n')) return splitParagraphExact(text);
   const out: string[] = [];
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
-    const seg = i === lines.length - 1 ? lines[i] : lines[i] + '\n';
-    if (!seg.trim()) {
+    const line = lines[i];
+    const nl = i === lines.length - 1 ? '' : '\n';
+    const seg = line + nl;
+    const trimmed = line.trim();
+    if (!trimmed) {
       if (seg) out.push(seg);
       continue;
     }
-    const pieces = splitParagraphExact(seg);
+    const leadLen = line.length - line.trimStart().length;
+    const lead = line.slice(0, leadLen);
+    const trail = line.slice(leadLen + trimmed.length) + nl;
+    const pieces = splitParagraphExact(trimmed);
     if (!pieces.length) {
       out.push(seg);
       continue;
     }
-    // splitParagraphExact 会丢弃尾部纯空白：把剩余字符补到最后一片，保证严格分区（按长度切分不错位）
+    // splitParagraphExact 可能丢弃尾部纯空白：先对齐 trimmed，再还原首尾空白与换行，保证严格分区
     const used = pieces.reduce((n, p) => n + p.length, 0);
-    if (used < seg.length) pieces[pieces.length - 1] += seg.slice(used);
+    if (used < trimmed.length) pieces[pieces.length - 1] += trimmed.slice(used);
+    if (lead) pieces[0] = lead + pieces[0];
+    if (trail) pieces[pieces.length - 1] += trail;
     out.push(...pieces);
   }
   return out;
@@ -189,10 +196,91 @@ export function shouldSkipInlineCode(code: string, keepAllInlineCode = false): b
   return !keepAllInlineCode && isPhoneticInlineCode(code);
 }
 
+/** 常见 HTML 命名实体解码表（对齐浏览器渲染后的 textContent）。 */
+const HTML_ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  mdash: '—',
+  ndash: '–',
+  hellip: '…',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+};
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));/g, (m, dec, hex, name) => {
+    if (dec !== undefined) {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    if (hex !== undefined) {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    const key = String(name).toLowerCase();
+    return Object.prototype.hasOwnProperty.call(HTML_ENTITIES, key) ? HTML_ENTITIES[key] : m;
+  });
+}
+
+/** 按 CommonMark 规则暂存单/多反引号行内代码（不使用 lookbehind 以兼容旧版 iOS Safari）。 */
+function stashInlineCodeSpans(
+  line: string,
+  keepAllInlineCode: boolean,
+  stash: (value: string) => string,
+): string {
+  if (!line.includes('`')) return line;
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      out += line[i++];
+      continue;
+    }
+    let ticks = 0;
+    while (i + ticks < line.length && line[i + ticks] === '`') ticks++;
+    const contentStart = i + ticks;
+    // 查找等长的闭合反引号串（前后不能紧贴额外反引号）
+    let j = contentStart;
+    let closeAt = -1;
+    while (j < line.length) {
+      if (line[j] !== '`') {
+        j++;
+        continue;
+      }
+      let run = 0;
+      while (j + run < line.length && line[j + run] === '`') run++;
+      if (run === ticks) {
+        closeAt = j;
+        break;
+      }
+      j += run;
+    }
+    if (closeAt === -1) {
+      out += line.slice(i, contentStart);
+      i = contentStart;
+      continue;
+    }
+    let code = line.slice(contentStart, closeAt);
+    // CommonMark：首尾各有一个空格且内容非全空格时，剥掉首尾各一个空格
+    if (code.length >= 2 && code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) {
+      code = code.slice(1, -1);
+    }
+    out += stash(shouldSkipInlineCode(code, keepAllInlineCode) ? '' : code);
+    i = closeAt + ticks;
+  }
+  return out;
+}
+
 /**
  * 剥行内 Markdown 语法（不含块级列表前缀，供标题与正文共用）：
- * 嵌入/图片、wikilink、markdown 链接、行内代码、Obsidian 注释/高亮/删除线、加粗与斜体、转义标点。
- * 先暂存行内代码与反斜杠转义，避免代码内的 == / ~~ / __ / * 被误当成 Markdown 语法剥掉。
+ * 嵌入/图片、wikilink、markdown 链接、行内代码、Obsidian 注释/高亮/删除线、加粗与斜体、转义标点、
+ * 行内 HTML/实体、自动链接、脚注引用与行尾硬换行符。
+ * 先暂存行内代码与反斜杠转义，避免代码内的 == / ~~ / __ / * / &lt; 被误当成 Markdown/HTML 语法剥掉。
  */
 export function cleanInlineFormatting(line: string, keepAllInlineCode = false): string {
   const saved: string[] = [];
@@ -201,44 +289,68 @@ export function cleanInlineFormatting(line: string, keepAllInlineCode = false): 
     saved.push(value);
     return token;
   };
-  const cleaned = line
-    // 行内代码先暂存：默认保留内容（仅去反引号），仅在阅读代码关闭时跳过音标（如词表单词后的注音）
-    .replace(/`([^`]*)`/g, (_m, code: string) =>
-      stash(shouldSkipInlineCode(code, keepAllInlineCode) ? '' : code),
-    )
+  const withCodeStashed = stashInlineCodeSpans(line, keepAllInlineCode, stash);
+  const cleaned = withCodeStashed
     // 反斜杠转义标点先暂存，避免 \*a\* 被当成斜体剥掉，同时还原为渲染后的字面符号
     .replace(/\\([\\`*_{}[\]()#+\-.!~=|<>])/g, (_m, ch: string) => stash(ch))
-    // Obsidian 注释（阅读视图不可见）
+    // CommonMark 行尾硬换行反斜杠
+    .replace(/\\$/, '')
+    // Obsidian 注释与 HTML 注释（阅读视图不可见）
     .replace(/%%.*?%%/g, '')
-    .replace(/!\[\[[^\]]*\]\]/g, '')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, a: string, b?: string) =>
-      b !== undefined ? b : a,
+    .replace(/<!--[\s\S]*?-->/g, '')
+    // 自动链接 <https://...> / <mailto:...> / <user@host>（先于 HTML 标签处理，并暂存以保护 URL 中的 _ / *）
+    .replace(/<((?:https?|ftp):\/\/[^\s<>]+)>/gi, (_m, url: string) => stash(url))
+    .replace(/<mailto:([^\s<>]+)>/gi, (_m, addr: string) => stash(addr))
+    .replace(/<([^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)>/g, (_m, addr: string) => stash(addr))
+    // 行内 <br> 与常见行内 HTML 标签（白名单匹配，避免误伤 Array<string> / x < y）
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(
+      /<\/?(?:span|u|b|i|em|strong|mark|del|s|ins|sub|sup|kbd|font|small|big|abbr|cite|q|a|code|ruby|rt|rp|center|div)(?:\s[^<>]*)?\/?>/gi,
+      '',
     )
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/!\[\[[^\]]*\]\]/g, '')
+    .replace(/!\[[^\]]*\]\((?:[^()]|\([^()]*\))*\)/g, '')
+    // 脚注引用 [^1]（阅读视图渲染为上标标注，不朗读且与 DOM 跳过 .footnote-ref 对齐）
+    .replace(/\[\^[^\]\s]+\](?!:)/g, '')
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, a: string, b?: string) => {
+      if (b !== undefined) return b;
+      if (a.startsWith('#')) return a.slice(1).replace(/#/g, ' > ');
+      return a.includes('#') ? a.replace(/#/g, ' > ') : a;
+    })
+    .replace(/\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, '$1')
     // Obsidian 高亮与 GFM 删除线（首尾非空白，避免误伤 `a == b == c`）
     .replace(/==(\S(?:[^=\n]*\S)?)==/g, '$1')
     .replace(/~~(\S(?:[^~\n]*\S)?)~~/g, '$1')
-    // 加粗与斜体（下划线形式仅在非 ASCII 单词边界生效，保护 snake_case 标识符）
-    .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
-    .replace(/\*\*([^*]*)\*\*/g, '$1')
+    // 加粗与斜体（允许 **粗体含 *斜体*** 嵌套；单 * 要求首尾非空白，保护 `2 * 3 * 4`；下划线保护 snake_case）
+    .replace(/\*\*\*(\S(?:[^*\n]*\S)?)\*\*\*/g, '$1')
+    .replace(/\*\*(\S(?:[^*\n]|\*(?!\*))*\S|\S)\*\*/g, '$1')
     .replace(/(^|[^\w])___([^_\n]+)___(?=[^\w]|$)/g, '$1$2')
     .replace(/(^|[^\w])__([^_\n]+)__(?=[^\w]|$)/g, '$1$2')
-    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/\*(\S(?:[^*\n]*\S)?)\*/g, '$1')
     .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, '$1$2');
-  return cleaned.replace(/\uE000(\d+)\uE001/g, (_m, idx: string) => saved[Number(idx)] ?? '');
+  return decodeHtmlEntities(cleaned).replace(
+    /\uE000(\d+)\uE001/g,
+    (_m, idx: string) => saved[Number(idx)] ?? '',
+  );
+}
+
+/** 剥掉 Obsidian 块引用 ID（阅读视图隐藏，如 `正文内容。 ^block-id`）。 */
+function stripBlockId(line: string): string {
+  return line.replace(/\s+\^[A-Za-z0-9-]+$/, '');
 }
 
 /**
- * 与渲染后文本对齐：先剥块级列表前缀与任务勾选框（与 CommonMark 解析顺序一致，避免误伤 `**1.** 重点`），
- * 再剥行内 Markdown 语法。仅剥真正的 Markdown 有序列表（`1. `），不误伤中文编号（`1、 `）。
+ * 与渲染后文本对齐：先剥块级列表前缀、任务勾选框、脚注定义前缀与块 ID（与 CommonMark 解析顺序一致，
+ * 避免误伤 `**1.** 重点`），再剥行内 Markdown 语法。仅剥真正的 Markdown 有序列表（`1. ` / `1) `），
+ * 不误伤中文编号（`1、 `）。
  */
 export function cleanInlineMarkdown(line: string, keepInlineCode = false): string {
-  const withoutListPrefix = line
-    // 任务列表项：列表前缀连同勾选框语法一起去掉（渲染后的 checkbox 元素不含文本，留着就对不上）
-    .replace(/^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s+/, '')
+  const withoutListPrefix = stripBlockId(line)
+    // 任务列表项：支持 [ ] / [x] / [/] / [-] 等单字符状态
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s+\[[^\]]\]\s+/, '')
     .replace(/^\s*[-*+]\s+/, '')
-    .replace(/^\s*\d+\.\s+/, '');
+    .replace(/^\s*\d+[.)]\s+/, '')
+    .replace(/^\s*\[\^[^\]\s]+\]:\s*/, '');
   return cleanInlineFormatting(withoutListPrefix, keepInlineCode);
 }
 
@@ -334,7 +446,7 @@ export async function buildUnits(
     }
     const h = line.match(/^(#{1,6})\s+(.+?)\s*(?:%%t=[\d.]+%%)?\s*$/);
     if (h) {
-      heading = cleanInlineFormatting(h[2], includeCode).trim();
+      heading = cleanInlineFormatting(stripBlockId(h[2]), includeCode).trim();
       level = h[1].length;
       if (heading) {
         await push(heading, 'heading', null, level, lineNum);
@@ -348,7 +460,7 @@ export async function buildUnits(
       if (isTableSeparator(cells)) continue;
       for (const cell of cells) {
         const clean = cleanInlineMarkdown(cell, includeCode);
-        for (const piece of splitParagraphExact(clean)) {
+        for (const piece of splitLinesExact(clean)) {
           const text = piece.trim();
           if (text) await push(text, 'text', heading, level, lineNum);
         }
@@ -358,10 +470,10 @@ export async function buildUnits(
     if (!line || THEMATIC_BREAK.test(line)) {
       continue;
     }
-    // 按行切句：一行一句（词表「每行一个单词」天然一单词一句，有无注音都一样）。
-    // 渲染侧把连续行合并成一个 <p>，标注侧用 splitLinesExact 把软换行也当切分点，两边严格对齐。
+    // 按行切句：一行一句（词表「每行一个单词」天然一单词一句，有无注音都一样）；
+    // 行内含 <br> 时按换行拆句，与渲染侧 splitLinesExact 严格对齐。
     const clean = cleanInlineMarkdown(line, includeCode);
-    for (const piece of splitParagraphExact(clean)) {
+    for (const piece of splitLinesExact(clean)) {
       const text = piece.trim();
       if (text) {
         await push(text, 'text', heading, level, lineNum);
@@ -373,19 +485,24 @@ export async function buildUnits(
 
 /**
  * 句子文本 → 单元 的同步查表索引。
- * DOM 标注侧不做哈希（post-processor 必须同步），按规范文本直接查表即可对齐 id。
+ * DOM 标注侧不做哈希（post-processor 必须同步），按规范文本直接查表即可对齐 id；
+ * 精确表未命中时退回空白折叠规范表（抹平 &nbsp; / 连续空格 / HTML 剥离残留双空格差异）。
  */
 export class UnitIndex {
   private byText = new Map<string, ReadingUnit>();
+  private byNorm = new Map<string, ReadingUnit>();
 
   constructor(units: ReadingUnit[]) {
     for (const u of units) {
       this.byText.set(canonText(u.text), u);
+      const norm = normForMatch(u.text);
+      if (norm && !this.byNorm.has(norm)) this.byNorm.set(norm, u);
     }
   }
 
   findByText(text: string): ReadingUnit | undefined {
-    return this.byText.get(canonText(text.trim()));
+    const trimmed = text.trim();
+    return this.byText.get(canonText(trimmed)) ?? this.byNorm.get(normForMatch(trimmed));
   }
 }
 

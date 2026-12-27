@@ -9,6 +9,7 @@ import {
   isTableSeparator,
   locateUnit,
   neighborUnitTexts,
+  splitLinesExact,
   splitParagraphExact,
   splitTableRow,
   stripFrontmatter,
@@ -81,6 +82,35 @@ describe('splitParagraphExact', () => {
 
   it('空白片段被丢弃，片段保留原文（前导空格由下游 trim）', () => {
     expect(splitParagraphExact('。 之后是空白。')).toEqual(['。', ' 之后是空白。']);
+  });
+
+  it('句界后紧跟直角引号「」时正确断句', () => {
+    expect(splitParagraphExact('他说：「你好。」然后走了。')).toEqual([
+      '他说：「你好。」',
+      '然后走了。',
+    ]);
+  });
+});
+
+describe('splitLinesExact', () => {
+  it('行尾 \\n 与行首缩进/空格不会导致 80 字切点与 buildUnits 偏移', async () => {
+    const line80 = '甲'.repeat(80);
+    const md = `${line80}\n第二行`;
+    const units = await buildUnits(md);
+    expect(units.map((u) => u.text)).toEqual([line80, '第二行']);
+
+    const domText = `${line80}\n第二行`;
+    const pieces = splitLinesExact(domText);
+    expect(pieces.join('')).toBe(domText);
+    expect(pieces.map((p) => p.trim())).toEqual([line80, '第二行']);
+
+    // 任务列表项在 DOM 中跳过 <input> 后常带前导空格，且超 80 字时切点须与 buildUnits 完全对齐
+    const longLine = '乙'.repeat(95);
+    const taskUnits = await buildUnits(`- [x] ${longLine}`);
+    const domTask = ` ${longLine}`;
+    const taskPieces = splitLinesExact(domTask);
+    expect(taskPieces.join('')).toBe(domTask);
+    expect(taskPieces.map((p) => p.trim())).toEqual(taskUnits.map((u) => u.text));
   });
 });
 
@@ -208,9 +238,45 @@ describe('cleanInlineMarkdown', () => {
   it('任务列表项连勾选框语法一起剥（渲染后的 checkbox 不含文本）', () => {
     expect(cleanInlineMarkdown('- [ ] 待办一')).toBe('待办一');
     expect(cleanInlineMarkdown('- [x] 已完成')).toBe('已完成');
+    expect(cleanInlineMarkdown('- [/] 进行中')).toBe('进行中');
     expect(cleanInlineMarkdown('1. [ ] 有序待办')).toBe('有序待办');
+    expect(cleanInlineMarkdown('1) 括号有序项')).toBe('括号有序项');
     // 无列表前缀的普通段落保持原样，仍能与渲染文本对齐
     expect(cleanInlineMarkdown('[ ] 不是任务列表')).toBe('[ ] 不是任务列表');
+  });
+
+  it('兼容双反引号代码、行内 HTML/实体、自动链接、嵌套粗斜体、块 ID、脚注与锚点双链', () => {
+    expect(cleanInlineFormatting('双反引号 ``a `b` c`` 与 `` `x` `` 保留')).toBe(
+      '双反引号 a `b` c 与 `x` 保留',
+    );
+    expect(
+      cleanInlineFormatting('带 <u>下划线</u> 和 <span style="color:red">红字</span><!-- 隐藏 -->'),
+    ).toBe('带 下划线 和 红字');
+    // 不误伤泛型与大小于号
+    expect(cleanInlineFormatting('泛型 Array<string> 且 1 < 2 > 0')).toBe(
+      '泛型 Array<string> 且 1 < 2 > 0',
+    );
+    expect(cleanInlineFormatting('实体 A&nbsp;&amp;&nbsp;B &lt;C&gt; &mdash; &#39;ok&#39;')).toBe(
+      "实体 A & B <C> — 'ok'",
+    );
+    // 行内代码中的实体保持字面值（与 CommonMark 一致）
+    expect(cleanInlineFormatting('代码 `&lt;div&gt;` 保持原样')).toBe('代码 &lt;div&gt; 保持原样');
+    expect(cleanInlineFormatting('访问 <https://example.com/a_b_c> 查看')).toBe(
+      '访问 https://example.com/a_b_c 查看',
+    );
+    expect(cleanInlineFormatting('看 [[笔记#标题]] 和 [[#本页节]]')).toBe(
+      '看 笔记 > 标题 和 本页节',
+    );
+    expect(cleanInlineFormatting('参考 [维基](https://en.wikipedia.org/wiki/Foo_(bar)) 说明')).toBe(
+      '参考 维基 说明',
+    );
+    expect(cleanInlineFormatting('**粗体含 *斜体* 内容** 与 2 * 3 * 4')).toBe(
+      '粗体含 斜体 内容 与 2 * 3 * 4',
+    );
+    expect(cleanInlineMarkdown('正文内容[^1]。 ^block-123')).toBe('正文内容。');
+    expect(cleanInlineMarkdown('[^1]: 脚注说明内容')).toBe('脚注说明内容');
+    expect(cleanInlineFormatting('行尾硬换行\\')).toBe('行尾硬换行');
+    expect(cleanInlineFormatting('行尾字面反斜杠\\\\')).toBe('行尾字面反斜杠\\');
   });
 });
 
@@ -438,11 +504,18 @@ describe('buildUnits', () => {
 });
 
 describe('UnitIndex', () => {
-  it('按文本（含排版差异）查回单元', async () => {
-    const units = await buildUnits('他说“你好”。再见！');
+  it('按文本（含排版差异与空白/不间断空格差异）查回单元', async () => {
+    const units = await buildUnits('他说“你好”。再见！\n\n前置  后置。');
     const index = new UnitIndex(units);
     expect(index.findByText('他说"你好"。')?.id).toBe(units[0].id);
+    expect(index.findByText('前置\u00a0后置。')?.id).toBe(units[2].id);
+    expect(index.findByText('前置 后置。')?.id).toBe(units[2].id);
     expect(index.findByText('不存在')).toBeUndefined();
+  });
+
+  it('行内 <br> 按换行拆成多句，标题块 ID 正确剥除', async () => {
+    const units = await buildUnits('## 标题一 ^h-1\n\n第一行<br>第二行');
+    expect(units.map((u) => u.text)).toEqual(['标题一', '第一行', '第二行']);
   });
 });
 

@@ -97,6 +97,49 @@ function isSectionRendered(s: PreviewSectionLike): s is PreviewSectionLike & { e
   return s.el.childElementCount > 0 || (s.el.textContent?.trim().length ?? 0) > 0;
 }
 
+function sectionLineDistance(
+  el: HTMLElement,
+  sections: readonly PreviewSectionLike[] | undefined,
+  line: number | undefined,
+): number {
+  if (!sections || line === undefined) return Number.POSITIVE_INFINITY;
+  for (const s of sections) {
+    if (
+      s.el &&
+      s.el.contains(el) &&
+      typeof s.lineStart === 'number' &&
+      typeof s.lineEnd === 'number'
+    ) {
+      if (line >= s.lineStart && line <= s.lineEnd) return 0;
+      return line < s.lineStart ? s.lineStart - line : line - s.lineEnd;
+    }
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+function pickNearestBySection(
+  els: HTMLElement[],
+  sections: readonly PreviewSectionLike[] | undefined,
+  line: number | undefined,
+  maxDistance: number,
+): HTMLElement | undefined {
+  if (!sections?.length || line === undefined) return undefined;
+  let best: HTMLElement | undefined;
+  let bestDist = Number.POSITIVE_INFINITY;
+  let tied = false;
+  for (const el of els) {
+    const d = sectionLineDistance(el, sections, line);
+    if (d < bestDist) {
+      best = el;
+      bestDist = d;
+      tied = false;
+    } else if (d === bestDist) {
+      tied = true;
+    }
+  }
+  return !tied && bestDist <= maxDistance ? best : undefined;
+}
+
 const RETRY_DELAYS_MS = [80, 140, 220, 320, 450, 600];
 const FLASH_DURATION_MS = 900;
 
@@ -145,16 +188,26 @@ export class NoteHighlighter {
       | { kind: 'unrendered' }
       | { kind: 'miss' };
 
-    const pickFromScope = (scope: HTMLElement, strictSingle: boolean): HTMLElement | undefined => {
+    const pickFromScope = (
+      scope: HTMLElement,
+      strictSingle: boolean,
+      sections?: readonly PreviewSectionLike[],
+      relaxedSingleCtx = false,
+    ): HTMLElement | undefined => {
       const els = Array.from(scope.querySelectorAll<HTMLElement>(`.va-sent[data-va="${id}"]`)).filter(
         isElementVisible,
       );
       if (!els.length) return undefined;
       if (els.length === 1 && !strictSingle) return els[0];
       if (ctx) {
-        const hit = pickSpanByContext(els, ctx, els.length === 1 ? 3 : 6);
+        const minScore = els.length === 1 ? (relaxedSingleCtx ? 1 : 3) : 6;
+        const hit = pickSpanByContext(els, ctx, minScore);
         if (hit) return hit;
       }
+      // 长文档虚拟滚动卸载了靠前的重复句时，els[occurrence] 会越界；
+      // 若唯一候选位于目标行附近（≤3 行），直接按区块行距锁定
+      const bySection = pickNearestBySection(els, sections, line, 3);
+      if (bySection) return bySection;
       return els[occurrence] ?? (!strictSingle ? els[0] : undefined);
     };
 
@@ -170,6 +223,7 @@ export class NoteHighlighter {
       }
 
       const sections = line !== undefined ? target.getSections?.() : undefined;
+      let fallbackEl: HTMLElement | undefined;
       if (line !== undefined && sections && sections.length > 0) {
         const exact = sections.filter(
           (s) =>
@@ -184,43 +238,44 @@ export class NoteHighlighter {
             return { kind: 'unrendered' };
           }
           for (const sec of renderedExact) {
-            let hit = pickFromScope(sec.el, false);
+            let hit = pickFromScope(sec.el, false, sections);
             if (!hit && target.ensureWrapped) {
               target.ensureWrapped(sec.el);
-              hit = pickFromScope(sec.el, false);
+              hit = pickFromScope(sec.el, false, sections);
             }
             if (hit) return { kind: 'span', el: hit };
           }
-          // 行号刚好贴近相邻区块边界（如引用/列表包裹差一行）时补查紧邻已渲染区块
+          // 行号贴近相邻区块边界（如引用/列表/空行偏差 1~2 行）时补查紧邻已渲染区块
           const nearby = sections.filter(
             (s) =>
               !exact.includes(s) &&
               typeof s.lineStart === 'number' &&
               typeof s.lineEnd === 'number' &&
-              s.lineStart <= line + 1 &&
-              s.lineEnd >= line - 1 &&
+              s.lineStart <= line + 2 &&
+              s.lineEnd >= line - 2 &&
               isSectionRendered(s),
           );
           for (const sec of nearby) {
             if (!sec.el) continue;
-            let hit = pickFromScope(sec.el, false);
+            let hit = pickFromScope(sec.el, false, sections);
             if (!hit && target.ensureWrapped) {
               target.ensureWrapped(sec.el);
-              hit = pickFromScope(sec.el, false);
+              hit = pickFromScope(sec.el, false, sections);
             }
             if (hit) return { kind: 'span', el: hit };
           }
-          const fallbackEl = renderedExact.find((s) => isElementVisible(s.el))?.el;
-          if (fallbackEl) return { kind: 'section-fallback', el: fallbackEl };
+          // 先记录区块滚动兜底，但不要提前短路：继续在容器内查找，避免行号偏移或晚包装丢失划线
+          fallbackEl = renderedExact.find((s) => isElementVisible(s.el))?.el;
         }
       }
 
-      let hit = pickFromScope(target.container, true);
+      let hit = pickFromScope(target.container, true, sections, !!fallbackEl);
       if (!hit && target.ensureWrapped) {
         target.ensureWrapped(target.container);
-        hit = pickFromScope(target.container, true);
+        hit = pickFromScope(target.container, true, sections, !!fallbackEl);
       }
       if (hit) return { kind: 'span', el: hit };
+      if (fallbackEl) return { kind: 'section-fallback', el: fallbackEl };
       return { kind: 'miss' };
     };
 
@@ -385,12 +440,35 @@ function pickSpanByContext(
   return bestScore >= minScore ? best : undefined;
 }
 
+export interface AnnotationPostProcessorOptions {
+  /** 当前正在播放/暂停的单元 id；用于懒渲染挂载时补回丢失的高亮 */
+  getActiveId?: () => string | null;
+  /** 当包含当前激活句的虚拟化区块刚完成包装并即将挂载时回调（不改变滚动位置） */
+  onActiveSpanMounted?: () => void;
+}
+
 export function registerAnnotationPostProcessor(
   plugin: Plugin,
   getIndex: () => UnitIndex | null,
   isReadCodeActive: () => boolean = () => false,
   isReadTablesActive: () => boolean = () => false,
+  options: AnnotationPostProcessorOptions = {},
 ): void {
+  let resyncScheduled = false;
+  const scheduleActiveResync = () => {
+    if (resyncScheduled || !options.onActiveSpanMounted) return;
+    resyncScheduled = true;
+    const run = () => {
+      resyncScheduled = false;
+      options.onActiveSpanMounted?.();
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      window.setTimeout(run, 0);
+    }
+  };
+
   plugin.registerMarkdownPostProcessor((el: HTMLElement, _ctx: MarkdownPostProcessorContext) => {
     // Obsidian 逐块调用后处理器：el 本身常常就是 <p>/<h2>/<li>…，必须把它自己也算进候选；
     // callout 标题不是标题标签，靠类名补充候选；td/th 仅在阅读表格开启时参与（否则重复句计数会错位）
@@ -428,6 +506,12 @@ export function registerAnnotationPostProcessor(
           console.warn('[voice-aloud] wrap code failed', e);
         }
       }
+    }
+    // 虚拟滚动懒渲染（如未开跟读时手动滚到当前句、或长文档重新挂载区块）后补同步高亮：
+    // Obsidian 常在挂载 DOM 前触发 post-processor，故推迟到下一帧待节点接入视图后再同步。
+    const activeId = options.getActiveId?.();
+    if (activeId && el.querySelector(`.va-sent[data-va="${activeId}"]`)) {
+      scheduleActiveResync();
     }
   });
 }
@@ -525,16 +609,27 @@ function isSkippedUiNode(node: Node): boolean {
   );
 }
 
-function isSkippedInlineCodeNode(node: Node, skipPhoneticCode: boolean): boolean {
-  if (!skipPhoneticCode || node.nodeType !== 1) return false;
+/**
+ * 行内原位保留但不计入句子文本与偏移的节点：
+ * - 音标类行内代码（阅读代码关闭时）；
+ * - 脚注上标引用（sup.footnote-ref，与 cleanInlineFormatting 剥除 [^1] 对齐）；
+ * - Obsidian 内联嵌入（.internal-embed，与 cleanInlineFormatting 剥除 ![[...]] 对齐）。
+ */
+function isSkippedInlineNode(node: Node, skipPhoneticCode: boolean): boolean {
+  if (node.nodeType !== 1) return false;
   const el = node as HTMLElement;
-  return el.tagName === 'CODE' && shouldSkipInlineCode(el.textContent ?? '', false);
+  if (el.tagName === 'SUP' && el.classList.contains('footnote-ref')) return true;
+  if (el.classList.contains('internal-embed')) return true;
+  return (
+    skipPhoneticCode && el.tagName === 'CODE' && shouldSkipInlineCode(el.textContent ?? '', false)
+  );
 }
 
 /**
  * 元素的有效文本：句子切分与偏移计算共用同一套规则。
  * - <br> 映射为 \n，与解析侧按行切句对齐（Obsidian 默认关闭严格换行时软换行渲染为 <br>）；
  * - Obsidian 注入的折叠箭头/列表圆点等 UI 装饰节点不计入文本；
+ * - 脚注引用与内联嵌入原位保留但不计入文本，与解析侧清洗口径一致；
  * - skipCode（阅读代码关闭）时仅递归剔除音标类行内代码（与 sentences.ts 共用 shouldSkipInlineCode），
  *   普通行内数字/单词照常保留；嵌套在 strong/em/a 里的音标 CODE 同样剔除，避免偏移错位截断后续句子。
  * 点读定位（main.ts）也用它从 span 取文本，保证与单元文本同一口径。
@@ -545,7 +640,7 @@ export function effectiveText(node: Node, skipCode: boolean): string {
   const el = node as HTMLElement;
   if (el.tagName === 'BR') return '\n';
   if (isSkippedUiNode(el)) return '';
-  if (isSkippedInlineCodeNode(el, skipCode)) return '';
+  if (isSkippedInlineNode(el, skipCode)) return '';
   let out = '';
   for (const child of Array.from(el.childNodes)) {
     out += effectiveText(child, skipCode);
@@ -562,21 +657,22 @@ function wrapParagraph(
   const index = getIndex();
   if (!index) return;
   const isListItem = p.tagName === 'LI';
+  const isHeading = /^H[1-6]$/.test(p.tagName);
   // 阅读代码关闭时不朗读音标类行内代码（如词表单词后的注音），普通行内数字/单词默认保留，与解析侧一致
   const skipCode = !keepInlineCode;
   const childNodes = Array.from(p.childNodes);
   const joinSentence = (n: Node): boolean => {
     if (isSkippedUiNode(n)) return false;
-    if (isSkippedInlineCodeNode(n, skipCode)) return false;
+    if (isSkippedInlineNode(n, skipCode)) return false;
     return !isListItem || n.nodeType !== 1 || !LI_SKIP_TAGS.has((n as HTMLElement).tagName);
   };
   // 阅读代码关闭时音标行内代码整段剔除（含嵌套），与解析侧口径一致；见 effectiveText
   const effText = (node: Node): string => effectiveText(node, skipCode);
   const text = childNodes.filter(joinSentence).map(effText).join('');
   if (!text.trim()) return;
-  // 软换行（连续源码行渲染成同一段落）也当切分点：解析侧按行切句，
-  // 这里用 splitLinesExact 让段级 span 与行级单元一一对齐
-  const pieces = splitLinesExact(text);
+  // 标题在 buildUnits 中整行作为一个朗读单元（不按标点或 80 字拆句），标注侧优先整行匹配；
+  // 其余块用 splitLinesExact 按软换行与句界切分，与解析侧严格对齐。
+  const pieces = isHeading && index.findByText(text) ? [text] : splitLinesExact(text);
   if (!pieces.length) return;
   const units: Array<ReadingUnit | undefined> = pieces.map((x) => index.findByText(x));
   // 只处理属于当前笔记句子集的段落（至少一句命中）
@@ -601,11 +697,11 @@ function wrapParagraph(
     }
   };
 
-  // 元素的有效文本长度（与切分文本用同一个 effText：跳过的音标行内代码不计入）
+  // 元素的有效文本长度（与切分文本用同一个 effText：跳过的音标行内代码/脚注/嵌入不计入）
   const effLen = (node: Node): number => effText(node).length;
   const walk = (node: Node): void => {
-    if (isSkippedInlineCodeNode(node, skipCode)) {
-      // 音标行内代码不朗读：保留在 DOM 里（视觉不变），但不计入句子文本/偏移
+    if (isSkippedInlineNode(node, skipCode)) {
+      // 音标行内代码/脚注上标/内联嵌入不朗读：保留在 DOM 原位（视觉不变），但不计入句子文本/偏移
       span.appendChild(node);
       return;
     }
@@ -662,9 +758,9 @@ function wrapParagraph(
   };
 
   for (const child of childNodes) {
-    // 音标行内代码（如词表单词后的注音）：阅读代码关闭时不朗读，但必须留在原位置——
+    // 音标行内代码/脚注上标/内联嵌入不朗读，但必须留在原位置——
     // 放进当前句 span（不计入偏移），否则会跑到句子前面/后面，破坏原有显示顺序
-    if (isSkippedInlineCodeNode(child, skipCode)) {
+    if (isSkippedInlineNode(child, skipCode)) {
       span.appendChild(child);
       continue;
     }

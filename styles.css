@@ -4,6 +4,8 @@
   border-radius: 3px;
   padding: 1px 2px;
   margin: 0;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
   transition: background 0.15s;
 }
 
@@ -16,9 +18,15 @@
   background: var(--background-modifier-hover);
 }
 
+/* 使用前景层 text-decoration 绘制下划线，避免被行内 <code>/<mark>/<kbd> 等不透明背景遮断 */
 .va-sent.va-active {
   background: var(--background-modifier-active-hover);
-  box-shadow: inset 0 -2px 0 var(--text-accent);
+  text-decoration-line: underline;
+  text-decoration-style: solid;
+  text-decoration-color: var(--text-accent);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.26em;
+  text-decoration-skip-ink: none;
 }
 
 .va-sent.va-locate-flash {
@@ -28,11 +36,11 @@
 @keyframes va-locate-pulse {
   0% {
     background: color-mix(in srgb, var(--interactive-accent) 34%, transparent);
-    box-shadow: inset 0 -2px 0 var(--interactive-accent);
+    text-decoration-color: var(--interactive-accent);
   }
   100% {
     background: var(--background-modifier-active-hover);
-    box-shadow: inset 0 -2px 0 var(--text-accent);
+    text-decoration-color: var(--text-accent);
   }
 }
 
