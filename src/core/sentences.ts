@@ -1,5 +1,8 @@
 import { sha256Hex } from '../util/hash';
 
+/** 行内数学公式占位符（私有区字符，仅用于源码与 DOM 的断句/查表对齐，不进入朗读文本）。 */
+export const MATH_PLACEHOLDER = '\uE010';
+
 export interface ReadingUnit {
   /** 句子身份 = hash(规范句文本)。原文改动 → 文本变 → id 变 → 点击定位/缓存/续播精确对齐 */
   id: string;
@@ -8,6 +11,10 @@ export interface ReadingUnit {
   /** 该句在原始 Markdown 文档中的 0-based 行号（含 frontmatter 偏移），用于虚拟滚动与编辑视图定位 */
   line?: number;
   text: string;
+  /** 含行内数学公式时的 DOM 对齐文本（公式位置为 MATH_PLACEHOLDER）；无公式时省略 */
+  matchText?: string;
+  /** 按出现顺序记录的行内公式内容（去定界符），用于同骨架公式句在 DOM 侧消歧 */
+  mathTokens?: string[];
   kind: 'heading' | 'text';
   heading: string | null;
   level: number;
@@ -276,28 +283,186 @@ function stashInlineCodeSpans(
   return out;
 }
 
+interface MathToken {
+  raw: string;
+  inner: string;
+}
+
+interface CleanedLine {
+  matchText: string;
+  mathTokens: MathToken[];
+}
+
+/** 常见 LaTeX 符号 → Unicode 映射（仅用于同骨架公式句消歧，不改朗读文本）。 */
+const LATEX_SYMBOL_MAP: Record<string, string> = {
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
+  zeta: 'ζ', eta: 'η', theta: 'θ', vartheta: 'θ', iota: 'ι', kappa: 'κ',
+  lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', rho: 'ρ', sigma: 'σ',
+  tau: 'τ', upsilon: 'υ', phi: 'φ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
+  Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+  le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠', approx: '≈',
+  in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆', cup: '∪', cap: '∩',
+  times: '×', cdot: '·', pm: '±', mp: '∓', infty: '∞', to: '→', rightarrow: '→',
+  leftarrow: '←', Rightarrow: '⇒', Leftarrow: '⇐', Leftrightarrow: '⇔',
+  forall: '∀', exists: '∃', sum: '∑', prod: '∏', int: '∫', partial: '∂', nabla: '∇',
+};
+
+/** 把 LaTeX 源码或 MathML 文本归一为可比对的简化骨架（去定界符、空白、结构命令与花括号）。 */
+export function normalizeMathFingerprint(s: string): string {
+  return s
+    .replace(/^\$\$?|\$\$?$/g, '')
+    .replace(
+      /\\(?:left|right|big|Big|bigg|Bigg|text|mathrm|mathbf|mathit|mathbb|mathcal|operatorname|displaystyle|limits|quad|qquad|enspace|thinspace)\b/g,
+      '',
+    )
+    .replace(/\\([A-Za-z]+)/g, (_m, cmd: string) => LATEX_SYMBOL_MAP[cmd] ?? '')
+    .replace(/[\\{}^_\s]/g, '')
+    .toLowerCase();
+}
+
 /**
- * 剥行内 Markdown 语法（不含块级列表前缀，供标题与正文共用）：
- * 嵌入/图片、wikilink、markdown 链接、行内代码、Obsidian 注释/高亮/删除线、加粗与斜体、转义标点、
- * 行内 HTML/实体、自动链接、脚注引用与行尾硬换行符。
- * 先暂存行内代码与反斜杠转义，避免代码内的 == / ~~ / __ / * / &lt; 被误当成 Markdown/HTML 语法剥掉。
+ * 暂存行内数学公式（$...$ 与行内 $$...$$），并处理公式外的转义美元符号 \$：
+ * - 单美元遵循 Obsidian/Pandoc 规则：开 $ 后不可紧跟空白，闭 $ 前不可紧跟空白且其后不可紧跟数字，
+ *   且只检查第一个未转义 $（避免把 `$5 and $10` 误判成公式）；
+ * - 公式内部跳过 `\$` 等反斜杠转义，避免内部 `*`/`_`/`\`/`!`/`;` 被后续清洗破坏或误断句；
+ * - 命中时发出 `\uE011{idx}\uE012` 临时标记，清洗后再统一替换为 MATH_PLACEHOLDER 并仅保留存活项。
  */
-export function cleanInlineFormatting(line: string, keepAllInlineCode = false): string {
+function stashInlineMathSpans(
+  line: string,
+  stash: (value: string) => string,
+  mathTokens: MathToken[],
+): string {
+  if (!line.includes('$')) return line;
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === '\\' && i + 1 < line.length) {
+      if (line[i + 1] === '\\') {
+        out += '\\\\';
+        i += 2;
+        continue;
+      }
+      if (line[i + 1] === '$') {
+        out += stash('$');
+        i += 2;
+        continue;
+      }
+      out += line[i++];
+      continue;
+    }
+    if (line[i] !== '$') {
+      out += line[i++];
+      continue;
+    }
+    if (line[i + 1] === '$') {
+      let j = i + 2;
+      let closeAt = -1;
+      while (j < line.length) {
+        if (line[j] === '\\' && j + 1 < line.length) {
+          j += 2;
+          continue;
+        }
+        if (line[j] === '\uE000') {
+          const end = line.indexOf('\uE001', j + 1);
+          j = end === -1 ? j + 1 : end + 1;
+          continue;
+        }
+        if (line[j] === '$' && line[j + 1] === '$') {
+          closeAt = j;
+          break;
+        }
+        j++;
+      }
+      if (closeAt !== -1 && line.slice(i + 2, closeAt).trim().length > 0) {
+        const idx = mathTokens.length;
+        mathTokens.push({
+          raw: line.slice(i, closeAt + 2),
+          inner: line.slice(i + 2, closeAt),
+        });
+        out += `\uE011${idx}\uE012`;
+        i = closeAt + 2;
+        continue;
+      }
+      out += '$$';
+      i += 2;
+      continue;
+    }
+    if (i + 1 >= line.length || /\s/.test(line[i + 1])) {
+      out += line[i++];
+      continue;
+    }
+    let j = i + 1;
+    let closeAt = -1;
+    while (j < line.length) {
+      if (line[j] === '\\' && j + 1 < line.length) {
+        j += 2;
+        continue;
+      }
+      if (line[j] === '\uE000') {
+        const end = line.indexOf('\uE001', j + 1);
+        j = end === -1 ? j + 1 : end + 1;
+        continue;
+      }
+      if (line[j] === '$') {
+        closeAt = j;
+        break;
+      }
+      j++;
+    }
+    const validClose =
+      closeAt > i + 1 &&
+      !/\s/.test(line[closeAt - 1]) &&
+      !(closeAt + 1 < line.length && /[0-9]/.test(line[closeAt + 1]));
+    if (validClose) {
+      const idx = mathTokens.length;
+      mathTokens.push({
+        raw: line.slice(i, closeAt + 1),
+        inner: line.slice(i + 1, closeAt),
+      });
+      out += `\uE011${idx}\uE012`;
+      i = closeAt + 1;
+      continue;
+    }
+    out += line[i++];
+  }
+  return out;
+}
+
+function expandMathPlaceholders(
+  matchText: string,
+  tokens: readonly MathToken[],
+  startCursor = 0,
+): { text: string; nextCursor: number; used: MathToken[] } {
+  let cursor = startCursor;
+  const used: MathToken[] = [];
+  const text = matchText.replace(/\uE010/g, () => {
+    const tok = tokens[cursor++];
+    if (!tok) return '';
+    used.push(tok);
+    return tok.raw;
+  });
+  return { text, nextCursor: cursor, used };
+}
+
+function cleanInlineFormattingDetailed(line: string, keepAllInlineCode = false): CleanedLine {
   const saved: string[] = [];
   const stash = (value: string): string => {
     const token = `\uE000${saved.length}\uE001`;
     saved.push(value);
     return token;
   };
-  const withCodeStashed = stashInlineCodeSpans(line, keepAllInlineCode, stash);
-  const cleaned = withCodeStashed
+  const rawMathTokens: MathToken[] = [];
+  // 先暂存行内代码，再剥注释，再暂存行内公式：保护代码/公式内符号不被后续规则破坏
+  const withCodeStashed = stashInlineCodeSpans(line, keepAllInlineCode, stash)
+    .replace(/%%.*?%%/g, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const withMathStashed = stashInlineMathSpans(withCodeStashed, stash, rawMathTokens);
+  const cleaned = withMathStashed
     // 反斜杠转义标点先暂存，避免 \*a\* 被当成斜体剥掉，同时还原为渲染后的字面符号
     .replace(/\\([\\`*_{}[\]()#+\-.!~=|<>])/g, (_m, ch: string) => stash(ch))
     // CommonMark 行尾硬换行反斜杠
     .replace(/\\$/, '')
-    // Obsidian 注释与 HTML 注释（阅读视图不可见）
-    .replace(/%%.*?%%/g, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
     // 自动链接 <https://...> / <mailto:...> / <user@host>（先于 HTML 标签处理，并暂存以保护 URL 中的 _ / *）
     .replace(/<((?:https?|ftp):\/\/[^\s<>]+)>/gi, (_m, url: string) => stash(url))
     .replace(/<mailto:([^\s<>]+)>/gi, (_m, addr: string) => stash(addr))
@@ -328,15 +493,44 @@ export function cleanInlineFormatting(line: string, keepAllInlineCode = false): 
     .replace(/(^|[^\w])__([^_\n]+)__(?=[^\w]|$)/g, '$1$2')
     .replace(/\*(\S(?:[^*\n]*\S)?)\*/g, '$1')
     .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, '$1$2');
-  return decodeHtmlEntities(cleaned).replace(
+  const restored = decodeHtmlEntities(cleaned).replace(
     /\uE000(\d+)\uE001/g,
     (_m, idx: string) => saved[Number(idx)] ?? '',
   );
+  const mathTokens: MathToken[] = [];
+  const matchText = restored.replace(/\uE011(\d+)\uE012/g, (_m, idx: string) => {
+    const tok = rawMathTokens[Number(idx)];
+    if (!tok) return '';
+    mathTokens.push(tok);
+    return MATH_PLACEHOLDER;
+  });
+  return { matchText, mathTokens };
+}
+
+/**
+ * 剥行内 Markdown 语法（不含块级列表前缀，供标题与正文共用）：
+ * 嵌入/图片、wikilink、markdown 链接、行内代码、行内数学公式、Obsidian 注释/高亮/删除线、
+ * 加粗与斜体、转义标点、行内 HTML/实体、自动链接、脚注引用与行尾硬换行符。
+ * 先暂存行内代码与行内公式，避免其中的 == / ~~ / __ / * / \ / &lt; 被误当成 Markdown/HTML 语法剥掉。
+ */
+export function cleanInlineFormatting(line: string, keepAllInlineCode = false): string {
+  const { matchText, mathTokens } = cleanInlineFormattingDetailed(line, keepAllInlineCode);
+  return mathTokens.length ? expandMathPlaceholders(matchText, mathTokens).text : matchText;
 }
 
 /** 剥掉 Obsidian 块引用 ID（阅读视图隐藏，如 `正文内容。 ^block-id`）。 */
 function stripBlockId(line: string): string {
   return line.replace(/\s+\^[A-Za-z0-9-]+$/, '');
+}
+
+function cleanInlineMarkdownDetailed(line: string, keepInlineCode = false): CleanedLine {
+  const withoutListPrefix = stripBlockId(line)
+    // 任务列表项：支持 [ ] / [x] / [/] / [-] 等单字符状态
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s+\[[^\]]\]\s+/, '')
+    .replace(/^\s*[-*+]\s+/, '')
+    .replace(/^\s*\d+[.)]\s+/, '')
+    .replace(/^\s*\[\^[^\]\s]+\]:\s*/, '');
+  return cleanInlineFormattingDetailed(withoutListPrefix, keepInlineCode);
 }
 
 /**
@@ -345,13 +539,8 @@ function stripBlockId(line: string): string {
  * 不误伤中文编号（`1、 `）。
  */
 export function cleanInlineMarkdown(line: string, keepInlineCode = false): string {
-  const withoutListPrefix = stripBlockId(line)
-    // 任务列表项：支持 [ ] / [x] / [/] / [-] 等单字符状态
-    .replace(/^\s*(?:[-*+]|\d+[.)])\s+\[[^\]]\]\s+/, '')
-    .replace(/^\s*[-*+]\s+/, '')
-    .replace(/^\s*\d+[.)]\s+/, '')
-    .replace(/^\s*\[\^[^\]\s]+\]:\s*/, '');
-  return cleanInlineFormatting(withoutListPrefix, keepInlineCode);
+  const { matchText, mathTokens } = cleanInlineMarkdownDetailed(line, keepInlineCode);
+  return mathTokens.length ? expandMathPlaceholders(matchText, mathTokens).text : matchText;
 }
 
 /** 拆表格行：去首尾 |，按未转义 | 切格，\\| 转为字面 |。 */
@@ -407,18 +596,62 @@ export async function buildUnits(
     heading: string | null,
     level: number,
     line: number,
+    meta?: { matchText?: string; mathTokens?: string[] },
   ): Promise<void> => {
     const id = await sha256Hex(canonText(text));
     const occurrence = seen.get(id) ?? 0;
     seen.set(id, occurrence + 1);
-    units.push({ id, occurrence, line, text, kind, heading, level });
+    const unit: ReadingUnit = { id, occurrence, line, text, kind, heading, level };
+    if (meta?.matchText && meta.matchText !== text) unit.matchText = meta.matchText;
+    if (meta?.mathTokens?.length) unit.mathTokens = meta.mathTokens;
+    units.push(unit);
+  };
+  const pushCleanedPieces = async (
+    cleaned: CleanedLine,
+    heading: string | null,
+    level: number,
+    lineNum: number,
+  ): Promise<void> => {
+    let mathCursor = 0;
+    for (const piece of splitLinesExact(cleaned.matchText)) {
+      const trimmedMatch = piece.trim();
+      if (!trimmedMatch) continue;
+      if (cleaned.mathTokens.length) {
+        const expanded = expandMathPlaceholders(trimmedMatch, cleaned.mathTokens, mathCursor);
+        mathCursor = expanded.nextCursor;
+        const text = expanded.text.trim();
+        if (text) {
+          await push(text, 'text', heading, level, lineNum, {
+            matchText: trimmedMatch,
+            mathTokens: expanded.used.map((m) => m.inner),
+          });
+        }
+      } else {
+        await push(trimmedMatch, 'text', heading, level, lineNum);
+      }
+    }
   };
   let heading: string | null = null;
   let level = 2;
   let inFence = false;
+  let inMathBlock = false;
   // 主题分隔线（--- / *** / ___）不是内容，不产生朗读单元
   const THEMATIC_BREAK = /^(?:-{3,}|\*{3,}|_{3,})$/;
+  // 独立单行块级公式（$$...$$ 且内部不含其他 $$），在阅读视图渲染为 div.math-block
+  const STANDALONE_MATH_BLOCK = /^\$\$(?:(?!\$\$).)+\$\$$/;
   const rawLines = body.split('\n');
+  const hasClosingMathBlock = (fromIdx: number): boolean => {
+    let fence = false;
+    for (let k = fromIdx; k < rawLines.length; k++) {
+      const stripped = rawLines[k].trim().replace(/^(?:\s*>)+\s*/, '');
+      if (stripped.startsWith('```')) {
+        fence = !fence;
+        continue;
+      }
+      if (!fence && stripped.endsWith('$$')) return true;
+    }
+    return false;
+  };
   for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
     const rawLine = rawLines[lineIdx];
     const lineNum = startLine + lineIdx;
@@ -435,6 +668,12 @@ export async function buildUnits(
       }
       continue;
     }
+    if (inMathBlock) {
+      if (raw.replace(/^(?:\s*>)+\s*/, '').endsWith('$$')) {
+        inMathBlock = false;
+      }
+      continue;
+    }
     let line = raw;
     if (line.startsWith('>')) {
       // 引用：剥掉 > 前缀（含嵌套）与 callout 类型标记，正文/自定义标题照常朗读
@@ -444,12 +683,28 @@ export async function buildUnits(
       inFence = true;
       continue;
     }
+    // 块级公式 $$...$$（多行块须确认后文存在闭合 $$，防止未闭合的孤立 $$ 吞掉整篇笔记）
+    if (STANDALONE_MATH_BLOCK.test(line)) {
+      continue;
+    }
+    if (line.startsWith('$$') && !line.slice(2).includes('$$') && hasClosingMathBlock(lineIdx + 1)) {
+      inMathBlock = true;
+      continue;
+    }
     const h = line.match(/^(#{1,6})\s+(.+?)\s*(?:%%t=[\d.]+%%)?\s*$/);
     if (h) {
-      heading = cleanInlineFormatting(stripBlockId(h[2]), includeCode).trim();
+      const cleaned = cleanInlineFormattingDetailed(stripBlockId(h[2]), includeCode);
+      const headingMatch = cleaned.matchText.trim();
+      const expanded = cleaned.mathTokens.length
+        ? expandMathPlaceholders(headingMatch, cleaned.mathTokens)
+        : { text: headingMatch, nextCursor: 0, used: [] };
+      heading = expanded.text.trim();
       level = h[1].length;
       if (heading) {
-        await push(heading, 'heading', null, level, lineNum);
+        await push(heading, 'heading', null, level, lineNum, {
+          matchText: headingMatch,
+          mathTokens: expanded.used.map((m) => m.inner),
+        });
       }
       continue;
     }
@@ -459,11 +714,8 @@ export async function buildUnits(
       const cells = splitTableRow(line);
       if (isTableSeparator(cells)) continue;
       for (const cell of cells) {
-        const clean = cleanInlineMarkdown(cell, includeCode);
-        for (const piece of splitLinesExact(clean)) {
-          const text = piece.trim();
-          if (text) await push(text, 'text', heading, level, lineNum);
-        }
+        const cleaned = cleanInlineMarkdownDetailed(cell, includeCode);
+        await pushCleanedPieces(cleaned, heading, level, lineNum);
       }
       continue;
     }
@@ -471,14 +723,9 @@ export async function buildUnits(
       continue;
     }
     // 按行切句：一行一句（词表「每行一个单词」天然一单词一句，有无注音都一样）；
-    // 行内含 <br> 时按换行拆句，与渲染侧 splitLinesExact 严格对齐。
-    const clean = cleanInlineMarkdown(line, includeCode);
-    for (const piece of splitLinesExact(clean)) {
-      const text = piece.trim();
-      if (text) {
-        await push(text, 'text', heading, level, lineNum);
-      }
-    }
+    // 行内含 <br> 或行内公式时按占位骨架切句，与渲染侧 splitLinesExact 严格对齐。
+    const cleaned = cleanInlineMarkdownDetailed(line, includeCode);
+    await pushCleanedPieces(cleaned, heading, level, lineNum);
   }
   return units;
 }
@@ -486,23 +733,94 @@ export async function buildUnits(
 /**
  * 句子文本 → 单元 的同步查表索引。
  * DOM 标注侧不做哈希（post-processor 必须同步），按规范文本直接查表即可对齐 id；
- * 精确表未命中时退回空白折叠规范表（抹平 &nbsp; / 连续空格 / HTML 剥离残留双空格差异）。
+ * 同时索引含公式占位符的 matchText 与空白折叠规范表，并在同骨架公式句（仅公式内容不同）时
+ * 结合公式指纹与上下文块文本精准消歧。
  */
 export class UnitIndex {
-  private byText = new Map<string, ReadingUnit>();
-  private byNorm = new Map<string, ReadingUnit>();
+  private byText = new Map<string, ReadingUnit[]>();
+  private byNorm = new Map<string, ReadingUnit[]>();
+  private indexByUnit = new Map<ReadingUnit, number>();
+  private readonly allUnits: readonly ReadingUnit[];
 
   constructor(units: ReadingUnit[]) {
-    for (const u of units) {
-      this.byText.set(canonText(u.text), u);
-      const norm = normForMatch(u.text);
-      if (norm && !this.byNorm.has(norm)) this.byNorm.set(norm, u);
+    this.allUnits = units;
+    const add = (map: Map<string, ReadingUnit[]>, key: string, u: ReadingUnit) => {
+      if (!key) return;
+      const list = map.get(key);
+      if (list) {
+        if (!list.includes(u)) list.push(u);
+      } else {
+        map.set(key, [u]);
+      }
+    };
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      this.indexByUnit.set(u, i);
+      add(this.byText, canonText(u.text), u);
+      add(this.byNorm, normForMatch(u.text), u);
+      if (u.matchText) {
+        add(this.byText, canonText(u.matchText), u);
+        add(this.byNorm, normForMatch(u.matchText), u);
+      }
     }
   }
 
-  findByText(text: string): ReadingUnit | undefined {
+  private lookup(text: string): ReadingUnit[] | undefined {
     const trimmed = text.trim();
     return this.byText.get(canonText(trimmed)) ?? this.byNorm.get(normForMatch(trimmed));
+  }
+
+  findByText(text: string): ReadingUnit | undefined {
+    return this.lookup(text)?.[0];
+  }
+
+  /** 是否存在多个不同 id 映射到同一文本（常见于两句仅行内公式内容不同，如 `当 $x=1$ 时` 与 `当 $x=2$ 时`）。 */
+  hasMultipleIds(text: string): boolean {
+    const list = this.lookup(text);
+    if (!list || list.length <= 1) return false;
+    const firstId = list[0].id;
+    return list.some((u) => u.id !== firstId);
+  }
+
+  /** 按文本查找最佳匹配单元；遇到同骨架不同公式时结合公式指纹与前后文消歧。 */
+  findBestMatch(
+    text: string,
+    hints?: {
+      mathTexts?: readonly string[];
+      prevBlocks?: readonly string[];
+      nextBlocks?: readonly string[];
+    },
+  ): ReadingUnit | undefined {
+    const candidates = this.lookup(text);
+    if (!candidates?.length) return undefined;
+    if (candidates.length === 1) return candidates[0];
+    const firstId = candidates[0].id;
+    if (candidates.every((c) => c.id === firstId)) return candidates[0];
+
+    const domFingerprints = (hints?.mathTexts ?? []).map(normalizeMathFingerprint);
+    let best = candidates[0];
+    let bestScore = -1;
+    for (const c of candidates) {
+      let score = 0;
+      if (domFingerprints.length && c.mathTokens?.length === domFingerprints.length) {
+        for (let k = 0; k < domFingerprints.length; k++) {
+          const domFp = domFingerprints[k];
+          if (!domFp) continue;
+          const unitFp = normalizeMathFingerprint(c.mathTokens[k]);
+          if (unitFp && unitFp === domFp) score += 10;
+        }
+      }
+      const idx = this.indexByUnit.get(c);
+      if (idx !== undefined && (hints?.prevBlocks?.length || hints?.nextBlocks?.length)) {
+        const nb = neighborUnitTexts(this.allUnits, idx);
+        score += blockMatchScore(hints.prevBlocks, hints.nextBlocks, nb.prev, nb.next);
+      }
+      if (score > bestScore) {
+        best = c;
+        bestScore = score;
+      }
+    }
+    return best;
   }
 }
 
@@ -558,20 +876,26 @@ export function blockMatchScore(
 /** 上下文窗口深度：向前/后各看多少个单元。 */
 const CTX_DEPTH = 6;
 
-/** 取 units[i] 前后各 CTX_DEPTH 个单元的文本（由近到远，跳过空）。 */
+/** 取 units[i] 前后各 CTX_DEPTH 个单元的对齐文本（由近到远；含公式句使用 matchText 与 DOM 对齐）。 */
 export function neighborUnitTexts(
   units: readonly ReadingUnit[],
   i: number,
 ): { prev: string[]; next: string[] } {
   const prev: string[] = [];
   const next: string[] = [];
-  for (let d = 1; d <= CTX_DEPTH && i - d >= 0; d++) prev.push(units[i - d].text);
-  for (let d = 1; d <= CTX_DEPTH && i + d < units.length; d++) next.push(units[i + d].text);
+  for (let d = 1; d <= CTX_DEPTH && i - d >= 0; d++) {
+    prev.push(units[i - d].matchText ?? units[i - d].text);
+  }
+  for (let d = 1; d <= CTX_DEPTH && i + d < units.length; d++) {
+    next.push(units[i + d].matchText ?? units[i + d].text);
+  }
   return { prev, next };
 }
 
-/** 定位重复句所需的上下文：目标句文本 + 前后各若干内容块的文本（由近到远）。 */
+/** 定位重复句所需的上下文：目标句文本（及可选 span id）+ 前后各若干内容块的文本（由近到远）。 */
 export interface LocateContext {
+  /** 已知的 span data-va id（点读点击时提供：用于同骨架公式句精确区分不同公式内容） */
+  id?: string;
   text: string;
   prevBlocks?: string[];
   nextBlocks?: string[];
@@ -579,19 +903,26 @@ export interface LocateContext {
 
 /**
  * 用「前后文」在单元序列中定位句子——重复文本（如全文 34 处「参考作文」）不会错：
- * 候选 = 规范文本匹配的单元，按 blockMatchScore 打分；平分取离 hint 最近者
+ * 候选 = 规范文本（或含公式占位符的 matchText）匹配的单元，按 blockMatchScore 打分；平分取离 hint 最近者
  * （hint 一般为文档序 occurrence 推出的单元下标）。无候选返回 -1。
  */
 export function locateUnit(units: ReadingUnit[], ctx: LocateContext, hint = -1): number {
   const target = normForMatch(ctx.text);
-  if (!target) return -1;
+  if (!target && !ctx.id) return -1;
   const prevBlocks = ctx.prevBlocks ?? [];
   const nextBlocks = ctx.nextBlocks ?? [];
+  const filterById = !!ctx.id && units.some((u) => u.id === ctx.id);
   let best = -1;
   let bestScore = 0;
   let bestDist = Number.POSITIVE_INFINITY;
   for (let i = 0; i < units.length; i++) {
-    if (normForMatch(units[i].text) !== target) continue;
+    const u = units[i];
+    if (filterById) {
+      if (u.id !== ctx.id) continue;
+    } else {
+      const m = u.matchText !== undefined ? normForMatch(u.matchText) : '';
+      if (normForMatch(u.text) !== target && m !== target) continue;
+    }
     const nb = neighborUnitTexts(units, i);
     const score =
       1 + blockMatchScore(prevBlocks, nextBlocks, nb.prev, nb.next);

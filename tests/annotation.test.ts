@@ -10,7 +10,13 @@ import {
   type PreviewSectionLike,
 } from '../src/core/annotation';
 import type { MarkdownPostProcessorContext, Plugin } from 'obsidian';
-import { buildUnits, UnitIndex, type ReadingUnit } from '../src/core/sentences';
+import {
+  buildUnits,
+  locateUnit,
+  MATH_PLACEHOLDER,
+  UnitIndex,
+  type ReadingUnit,
+} from '../src/core/sentences';
 
 /**
  * 正文标注（阅读视图）的 DOM 回归测试。
@@ -467,5 +473,87 @@ describe('NoteHighlighter 跟读与虚拟化滚动', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('行内数学公式（MathJax DOM 包装、高亮与点读）', () => {
+  it('回归：含 $2^n$ 行内公式的句子正常生成 .va-sent、顺序播放可高亮且点读可定位', async () => {
+    const md =
+      '原本学界普遍认为，对于 3-SAT 这类问题，大概 $2^n$ 级别是指数上不可能突破的界限。';
+    const units = await buildUnits(md);
+    expect(units).toHaveLength(1);
+
+    const root = render(
+      '<p>原本学界普遍认为，对于 3-SAT 这类问题，大概 ' +
+        '<span class="math math-inline is-loaded">' +
+        '<mjx-container class="MathJax" jax="CHTML">' +
+        '<mjx-math class="MJX-TEX" aria-hidden="true"><mjx-msup><mjx-mn></mjx-mn></mjx-msup></mjx-math>' +
+        '<mjx-assistive-mml unselectable="on" display="inline"><math><msup><mn>2</mn><mi>n</mi></msup></math></mjx-assistive-mml>' +
+        '</mjx-container></span>' +
+        ' 级别是指数上不可能突破的界限。</p>',
+    );
+    wrapAllReadingViews(() => new UnitIndex(units));
+
+    const span = root.querySelector<HTMLElement>('p > .va-sent');
+    expect(span).not.toBeNull();
+    expect(span?.dataset.va).toBe(units[0].id);
+    // MathJax DOM 完整保留在 .va-sent 内部，不被拆散
+    expect(span?.querySelector('span.math.math-inline mjx-container')).not.toBeNull();
+
+    // 顺序播放高亮
+    const hl = new NoteHighlighter();
+    hl.setActive(units[0].id, { follow: false, line: units[0].line });
+    expect(span?.classList.contains('va-active')).toBe(true);
+
+    // 点读模式：点击公式内部子节点能沿 closest('.va-sent') 找回唯一单元
+    const inner = span!.querySelector('mjx-math') as HTMLElement;
+    const hitSpan = inner.closest('.va-sent') as HTMLElement;
+    const spanText = effectiveText(hitSpan, true);
+    expect(spanText).toBe(
+      `原本学界普遍认为，对于 3-SAT 这类问题，大概 ${MATH_PLACEHOLDER} 级别是指数上不可能突破的界限。`,
+    );
+    const idx = locateUnit(units, { id: hitSpan.dataset.va, text: spanText });
+    expect(idx).toBe(0);
+  });
+
+  it('MathJax 尚未异步加载完成（空 span.math）以及加粗/超 80 字含公式句均能精确对齐', async () => {
+    const longPrefix = '前'.repeat(75);
+    const md = [
+      '加载前 **复杂度为 $O(2^n)$** 成立。',
+      `${longPrefix}中 $O(2^n \\cdot \\text{poly}(n))$ 后半段继续延伸`,
+    ].join('\n\n');
+    const units = await buildUnits(md);
+    expect(units).toHaveLength(3);
+
+    const root = render(
+      '<p>加载前 <strong>复杂度为 <span class="math math-inline"></span></strong> 成立。</p>' +
+        `<p>${longPrefix}中 <span class="math math-inline is-loaded"><mjx-container></mjx-container></span> 后半段继续延伸</p>`,
+    );
+    wrapAllReadingViews(() => new UnitIndex(units));
+
+    const spans = Array.from(root.querySelectorAll<HTMLElement>('.va-sent'));
+    expect(spans.map((s) => s.dataset.va)).toEqual(units.map((u) => u.id));
+    // 加粗与空 span.math 均原位保留
+    expect(spans[0].querySelector('strong > span.math.math-inline')).not.toBeNull();
+  });
+
+  it('同骨架不同公式的两句话各自贴上精确 data-va，高亮与点读互不串句', async () => {
+    const md = ['## 情况一', '', '当 $x = 1$ 时。', '', '## 情况二', '', '当 $x = 2$ 时。'].join(
+      '\n',
+    );
+    const units = await buildUnits(md);
+    const root = render(
+      '<h2>情况一</h2>' +
+        '<p>当 <span class="math math-inline is-loaded"><mjx-container><mjx-assistive-mml><math><mi>x</mi><mo>=</mo><mn>1</mn></math></mjx-assistive-mml></mjx-container></span> 时。</p>' +
+        '<h2>情况二</h2>' +
+        '<p>当 <span class="math math-inline is-loaded"><mjx-container><mjx-assistive-mml><math><mi>x</mi><mo>=</mo><mn>2</mn></math></mjx-assistive-mml></mjx-container></span> 时。</p>',
+    );
+    wrapAllReadingViews(() => new UnitIndex(units));
+
+    const pSpans = Array.from(root.querySelectorAll<HTMLElement>('p > .va-sent'));
+    expect(pSpans).toHaveLength(2);
+    expect(pSpans[0].dataset.va).toBe(units[1].id);
+    expect(pSpans[1].dataset.va).toBe(units[3].id);
+    expect(pSpans[0].dataset.va).not.toBe(pSpans[1].dataset.va);
   });
 });

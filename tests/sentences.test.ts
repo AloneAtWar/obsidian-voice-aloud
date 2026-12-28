@@ -8,7 +8,9 @@ import {
   isPhoneticInlineCode,
   isTableSeparator,
   locateUnit,
+  MATH_PLACEHOLDER,
   neighborUnitTexts,
+  normalizeMathFingerprint,
   splitLinesExact,
   splitParagraphExact,
   splitTableRow,
@@ -672,5 +674,91 @@ describe('blockMatchScore / neighborUnitTexts', () => {
     const nb = neighborUnitTexts(units, 1);
     expect(nb.prev).toEqual(['第一句。']);
     expect(nb.next).toEqual(['第三句。']);
+  });
+});
+
+describe('行内与块级数学公式（LaTeX / MathJax 对齐）', () => {
+  it('行内公式保留原朗读文本并生成占位 matchText，不被 * / _ / \\ / ! / ; 破坏或误断句', async () => {
+    const md = [
+      '原本学界普遍认为，对于 3-SAT 这类问题，大概 $2^n$ 级别是指数上不可能突破的界限。',
+      '当 $n! > 2^n$ 且 $P(x; y) = \\{a_1 * b_1\\}$ 时，成立。下一句。',
+      '## 关于 $O(2^n)$ 复杂度的讨论',
+    ].join('\n');
+    const units = await buildUnits(md);
+    expect(units.map((u) => u.text)).toEqual([
+      '原本学界普遍认为，对于 3-SAT 这类问题，大概 $2^n$ 级别是指数上不可能突破的界限。',
+      '当 $n! > 2^n$ 且 $P(x; y) = \\{a_1 * b_1\\}$ 时，成立。',
+      '下一句。',
+      '关于 $O(2^n)$ 复杂度的讨论',
+    ]);
+    expect(units[0].matchText).toBe(
+      `原本学界普遍认为，对于 3-SAT 这类问题，大概 ${MATH_PLACEHOLDER} 级别是指数上不可能突破的界限。`,
+    );
+    expect(units[0].mathTokens).toEqual(['2^n']);
+    expect(units[1].matchText).toBe(`当 ${MATH_PLACEHOLDER} 且 ${MATH_PLACEHOLDER} 时，成立。`);
+    expect(units[3].matchText).toBe(`关于 ${MATH_PLACEHOLDER} 复杂度的讨论`);
+  });
+
+  it('货币美元符号与转义 \\$ 不误判为公式，行内代码中的 $2^n$ 不误判为公式', async () => {
+    const md = [
+      '价格在 $5 到 $10 美元之间，区间 $10-$20。',
+      '转义 \\$2^n\\$ 与代码 `$2^n$` 都不是公式，只有 $2^n$ 是公式。',
+      '公式内含转义 $a + \\$5$ 仍正常识别。',
+    ].join('\n');
+    const units = await buildUnits(md);
+    expect(units[0].text).toBe('价格在 $5 到 $10 美元之间，区间 $10-$20。');
+    expect(units[0].matchText).toBeUndefined();
+    expect(units[1].text).toBe('转义 $2^n$ 与代码 $2^n$ 都不是公式，只有 $2^n$ 是公式。');
+    expect(units[1].matchText).toBe(
+      `转义 $2^n$ 与代码 $2^n$ 都不是公式，只有 ${MATH_PLACEHOLDER} 是公式。`,
+    );
+    expect(units[2].text).toBe('公式内含转义 $a + \\$5$ 仍正常识别。');
+    expect(units[2].matchText).toBe(`公式内含转义 ${MATH_PLACEHOLDER} 仍正常识别。`);
+  });
+
+  it('跳过独立块级公式 $$...$$（含多行与引用内），未闭合孤立 $$ 不吞后续正文', async () => {
+    const md = [
+      '前一句。',
+      '',
+      '$$',
+      'E = mc^2',
+      '$$',
+      '',
+      '$$a^2 + b^2 = c^2$$',
+      '',
+      '> $$',
+      '> x = 1',
+      '> $$',
+      '',
+      '行内 $$2^n$$ 仍保留。',
+      '',
+      '$$',
+      '未闭合后的正文仍保留。',
+    ].join('\n');
+    const units = await buildUnits(md);
+    expect(units.map((u) => u.text)).toEqual([
+      '前一句。',
+      '行内 $$2^n$$ 仍保留。',
+      '$$',
+      '未闭合后的正文仍保留。',
+    ]);
+    expect(units[1].matchText).toBe(`行内 ${MATH_PLACEHOLDER} 仍保留。`);
+  });
+
+  it('UnitIndex 与 locateUnit 支持含公式句与同骨架不同公式消歧', async () => {
+    const md = ['## 情况一', '当 $x = 1$ 时。', '', '## 情况二', '当 $x = 2$ 时。'].join('\n');
+    const units = await buildUnits(md);
+    const index = new UnitIndex(units);
+    const skeleton = `当 ${MATH_PLACEHOLDER} 时。`;
+    expect(index.hasMultipleIds(skeleton)).toBe(true);
+    expect(index.findBestMatch(skeleton, { mathTexts: ['x=1'] })?.id).toBe(units[1].id);
+    expect(index.findBestMatch(skeleton, { mathTexts: ['x=2'] })?.id).toBe(units[3].id);
+    // 无 MathML 文本时靠上下文也能区分
+    expect(index.findBestMatch(skeleton, { prevBlocks: ['情况二'] })?.id).toBe(units[3].id);
+    expect(normalizeMathFingerprint('\\alpha > 0')).toBe('α>0');
+
+    // 点读定位：传入 id 与占位符文本均可准确命中
+    expect(locateUnit(units, { id: units[3].id, text: skeleton })).toBe(3);
+    expect(locateUnit(units, { text: skeleton, prevBlocks: ['情况二'] })).toBe(3);
   });
 });

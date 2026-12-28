@@ -1,6 +1,7 @@
 import type { MarkdownPostProcessorContext, Plugin } from 'obsidian';
 import {
   blockMatchScore,
+  MATH_PLACEHOLDER,
   shouldSkipInlineCode,
   splitLinesExact,
   type ReadingUnit,
@@ -366,11 +367,11 @@ export function neighborTexts(el: HTMLElement): { prevBlocks: string[]; nextBloc
   const nextInBlock: string[] = [];
   if (idx >= 0) {
     for (let k = idx - 1; k >= Math.max(0, idx - 3); k--) {
-      const txt = inBlock[k].textContent ?? '';
+      const txt = effectiveText(inBlock[k], false);
       if (txt.trim()) prevInBlock.push(txt);
     }
     for (let k = idx + 1; k <= Math.min(inBlock.length - 1, idx + 3); k++) {
-      const txt = inBlock[k].textContent ?? '';
+      const txt = effectiveText(inBlock[k], false);
       if (txt.trim()) nextInBlock.push(txt);
     }
   }
@@ -402,7 +403,7 @@ function collectSiblingTexts(start: Element, dir: 'prev' | 'next'): string[] {
       cur = parent;
       continue;
     }
-    out.push(sib.textContent ?? '');
+    out.push(effectiveText(sib, false));
     cur = sib;
   }
   return out;
@@ -625,9 +626,37 @@ function isSkippedInlineNode(node: Node, skipPhoneticCode: boolean): boolean {
   );
 }
 
+/** Obsidian 行内 MathJax 公式节点（含未加载完成的 span.math 与独立 mjx-container）。 */
+function isMathInlineNode(node: Node): boolean {
+  if (node.nodeType !== 1) return false;
+  const el = node as HTMLElement;
+  return el.classList.contains('math') || el.tagName === 'MJX-CONTAINER';
+}
+
+function mathNodeHintText(el: HTMLElement): string {
+  const mml = el.querySelector('mjx-assistive-mml');
+  if (mml?.textContent) return mml.textContent;
+  return el.textContent ?? '';
+}
+
+function collectMathNodes(node: Node, skipCode: boolean, out: HTMLElement[]): void {
+  if (node.nodeType !== 1) return;
+  const el = node as HTMLElement;
+  if (el.tagName === 'BR' || isSkippedUiNode(el) || isSkippedInlineNode(el, skipCode)) return;
+  if (isMathInlineNode(el)) {
+    out.push(el);
+    return;
+  }
+  for (const child of Array.from(el.childNodes)) {
+    collectMathNodes(child, skipCode, out);
+  }
+}
+
 /**
  * 元素的有效文本：句子切分与偏移计算共用同一套规则。
  * - <br> 映射为 \n，与解析侧按行切句对齐（Obsidian 默认关闭严格换行时软换行渲染为 <br>）；
+ * - 行内数学公式（.math / mjx-container）整体映射为单字符 MATH_PLACEHOLDER，不进入 MathJax 内部，
+ *   与解析侧占位骨架精确对齐（无论 MathJax 是否已异步完成渲染）；
  * - Obsidian 注入的折叠箭头/列表圆点等 UI 装饰节点不计入文本；
  * - 脚注引用与内联嵌入原位保留但不计入文本，与解析侧清洗口径一致；
  * - skipCode（阅读代码关闭）时仅递归剔除音标类行内代码（与 sentences.ts 共用 shouldSkipInlineCode），
@@ -641,6 +670,7 @@ export function effectiveText(node: Node, skipCode: boolean): string {
   if (el.tagName === 'BR') return '\n';
   if (isSkippedUiNode(el)) return '';
   if (isSkippedInlineNode(el, skipCode)) return '';
+  if (isMathInlineNode(el)) return MATH_PLACEHOLDER;
   let out = '';
   for (const child of Array.from(el.childNodes)) {
     out += effectiveText(child, skipCode);
@@ -668,13 +698,49 @@ function wrapParagraph(
   };
   // 阅读代码关闭时音标行内代码整段剔除（含嵌套），与解析侧口径一致；见 effectiveText
   const effText = (node: Node): string => effectiveText(node, skipCode);
-  const text = childNodes.filter(joinSentence).map(effText).join('');
+  const joinedChildren = childNodes.filter(joinSentence);
+  const text = joinedChildren.map(effText).join('');
   if (!text.trim()) return;
   // 标题在 buildUnits 中整行作为一个朗读单元（不按标点或 80 字拆句），标注侧优先整行匹配；
   // 其余块用 splitLinesExact 按软换行与句界切分，与解析侧严格对齐。
   const pieces = isHeading && index.findByText(text) ? [text] : splitLinesExact(text);
   if (!pieces.length) return;
-  const units: Array<ReadingUnit | undefined> = pieces.map((x) => index.findByText(x));
+
+  const needDisambiguate = pieces.some((x) => index.hasMultipleIds(x));
+  const mathNodes: HTMLElement[] = [];
+  if (needDisambiguate && text.includes(MATH_PLACEHOLDER)) {
+    for (const child of joinedChildren) collectMathNodes(child, skipCode, mathNodes);
+  }
+  const prevSibs = needDisambiguate ? collectSiblingTexts(p, 'prev') : [];
+  const nextSibs = needDisambiguate ? collectSiblingTexts(p, 'next') : [];
+  let mathCursor = 0;
+  const units: Array<ReadingUnit | undefined> = pieces.map((x, idx) => {
+    let mathCount = 0;
+    if (mathNodes.length) {
+      for (let k = 0; k < x.length; k++) {
+        if (x[k] === MATH_PLACEHOLDER) mathCount++;
+      }
+    }
+    const pieceMathTexts =
+      mathCount > 0
+        ? mathNodes.slice(mathCursor, mathCursor + mathCount).map(mathNodeHintText)
+        : undefined;
+    mathCursor += mathCount;
+    if (!needDisambiguate || !index.hasMultipleIds(x)) return index.findByText(x);
+    const prevInBlock: string[] = [];
+    for (let k = idx - 1; k >= Math.max(0, idx - 3); k--) {
+      if (pieces[k].trim()) prevInBlock.push(pieces[k]);
+    }
+    const nextInBlock: string[] = [];
+    for (let k = idx + 1; k <= Math.min(pieces.length - 1, idx + 3); k++) {
+      if (pieces[k].trim()) nextInBlock.push(pieces[k]);
+    }
+    return index.findBestMatch(x, {
+      mathTexts: pieceMathTexts,
+      prevBlocks: [...prevInBlock, ...prevSibs],
+      nextBlocks: [...nextInBlock, ...nextSibs],
+    });
+  });
   // 只处理属于当前笔记句子集的段落（至少一句命中）
   if (!units.some(Boolean)) return;
 
@@ -707,6 +773,16 @@ function wrapParagraph(
     }
     if (si >= pieces.length) {
       span.appendChild(node);
+      return;
+    }
+    if (isMathInlineNode(node)) {
+      // 行内公式在 pieces 中恒占 1 个 MATH_PLACEHOLDER，必须整块保留，绝不下钻拆分 MathJax DOM
+      offset += 1;
+      span.appendChild(node);
+      if (offset >= pieces[si].length && pieces[si].length > 0) {
+        finishSentence();
+        offset = 0;
+      }
       return;
     }
     if (node.nodeType === 1 && (node as HTMLElement).tagName === 'BR') {

@@ -398,8 +398,9 @@ export default class VoiceAloudPlugin extends Plugin {
     // 点第 10 行的「朗读」就朗读第 10 行那句（不依赖所有 span 都在 DOM 里）
     this.registerDomEvent(document, 'click', (ev: MouseEvent) => {
       if (!this.pointRead.active) return;
-      const target = ev.target as HTMLElement | null;
-      const span = target?.closest?.('.va-sent') as HTMLElement | null;
+      const rawTarget = ev.target as Node | null;
+      const targetEl = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement ?? null;
+      const span = targetEl?.closest?.('.va-sent') as HTMLElement | null;
       if (span && span.dataset.va) {
         const units = this.player.getUnits();
         const scope = span.closest('.markdown-preview-view') ?? document;
@@ -425,6 +426,7 @@ export default class VoiceAloudPlugin extends Plugin {
         const idx = locateUnit(
           units,
           {
+            id: span.dataset.va,
             text: spanText,
             prevBlocks: nt.prevBlocks,
             nextBlocks: nt.nextBlocks,
