@@ -1,4 +1,5 @@
 import { randomId } from '../util/hash';
+import { parseCustomVoices } from './providers/openai-compatible';
 import { getProvider, webspeechProvider } from './providers/registry';
 import type { TtsAccountConfig, TtsProvider } from './providers/types';
 
@@ -52,8 +53,13 @@ export function resolveActive(settings: VoiceAloudSettings): ResolvedVoice {
   const provider = raw ? getProvider(raw.providerId) : undefined;
   if (raw && provider) {
     const voiceOverride = settings.voiceByAccount[raw.id];
+    const fallbackVoice =
+      !voiceOverride && !raw.voice.trim() && raw.providerId === 'openai-compatible'
+        ? (parseCustomVoices(raw.extra?.['voices'])[0]?.id ?? '')
+        : '';
+    const effectiveVoice = voiceOverride || raw.voice || fallbackVoice;
     const account: TtsAccountConfig =
-      voiceOverride && voiceOverride !== raw.voice ? { ...raw, voice: voiceOverride } : raw;
+      effectiveVoice !== raw.voice ? { ...raw, voice: effectiveVoice } : raw;
     return { provider, account };
   }
   return { provider: webspeechProvider, account: null };

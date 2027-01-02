@@ -1,6 +1,6 @@
 import { getProvider } from './providers/registry';
 import type { TtsAccountConfig } from './providers/types';
-import { audioCacheKey, canonicalExtra } from './cache/key';
+import { audioCacheKey, canonicalSynthesisExtra } from './cache/key';
 import type { AudioStorage, CacheOwner } from './cache/storage';
 
 export interface SynthRequest {
@@ -43,7 +43,7 @@ export class SynthService implements Synthesizer {
       voice: voice || account.voice,
       language: account.language,
       region: account.region,
-      extra: canonicalExtra(account.extra),
+      extra: canonicalSynthesisExtra(account.extra),
       // 供应商请求体形态版本（Azure 的 SSML 语言域）：变更后旧缓存自动失效
       synthesisRevision: getProvider(account.providerId)?.cacheRevision,
       text,

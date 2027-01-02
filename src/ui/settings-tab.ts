@@ -2,6 +2,7 @@ import { App, ButtonComponent, PluginSettingTab, Setting } from 'obsidian';
 import { Notice } from 'obsidian';
 import type { AudioStorage, CacheOwner, CacheStats, NoteCacheInfo } from '../core/cache/storage';
 import { getProvider } from '../core/providers/registry';
+import { parseCustomVoices } from '../core/providers/openai-compatible';
 import { AccountModal } from './account-modal';
 import { formatBytes } from '../util/format';
 import { t } from '../i18n';
@@ -135,10 +136,16 @@ export class VoiceAloudSettingTab extends PluginSettingTab {
     }
     for (const acc of this.host.settings.accounts) {
       const provider = getProvider(acc.providerId);
+      const displayVoice =
+        acc.voice.trim() ||
+        (acc.providerId === 'openai-compatible'
+          ? (parseCustomVoices(acc.extra?.['voices'])[0]?.id ?? '')
+          : '') ||
+        t('settings.voice-auto');
       new Setting(root)
         .setName(acc.name || acc.id)
         .setDesc(
-          `${provider?.name ?? acc.providerId} · ${t('settings.default-voice')}: ${acc.voice}`,
+          `${provider?.name ?? acc.providerId} · ${t('settings.default-voice')}: ${displayVoice}`,
         )
         .addButton((b: ButtonComponent) =>
           b.setButtonText(t('settings.edit')).onClick(() => {
@@ -146,8 +153,8 @@ export class VoiceAloudSettingTab extends PluginSettingTab {
               const idx = this.host.settings.accounts.findIndex((a) => a.id === saved.id);
               if (idx >= 0) this.host.settings.accounts[idx] = saved;
               await this.host.saveSettings();
-              this.host.refreshPlayerViews();
               this.host.onAccountsChanged();
+              this.host.refreshPlayerViews();
               this.display();
             }).open();
           }),
@@ -163,8 +170,8 @@ export class VoiceAloudSettingTab extends PluginSettingTab {
             }
             delete this.host.settings.voiceByAccount[acc.id];
             await this.host.saveSettings();
-            this.host.refreshPlayerViews();
             this.host.onAccountsChanged();
+            this.host.refreshPlayerViews();
             this.display();
           }),
         );
@@ -178,8 +185,8 @@ export class VoiceAloudSettingTab extends PluginSettingTab {
           new AccountModal(this.app, null, async (saved) => {
             this.host.settings.accounts.push(saved);
             await this.host.saveSettings();
-            this.host.refreshPlayerViews();
             this.host.onAccountsChanged();
+            this.host.refreshPlayerViews();
             this.display();
           }).open();
         }),
