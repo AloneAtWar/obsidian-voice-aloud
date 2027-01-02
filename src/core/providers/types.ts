@@ -1,3 +1,5 @@
+import type { VoiceOption } from '../voice-catalog';
+
 /** TTS 供应商层的统一契约：所有适配器实现此接口，注册进 registry。 */
 
 export interface SynthesizeInput {
@@ -63,6 +65,8 @@ export type HttpFn = (req: HttpRequest) => Promise<HttpResponse>;
 export interface HealthResult {
   ok: boolean;
   message?: string;
+  /** 支持音色发现的供应商在健康检查时附带发现到的音色数量。 */
+  discoveredVoices?: number;
 }
 
 export interface TtsProvider {
@@ -76,6 +80,10 @@ export interface TtsProvider {
   /** 新账号的默认字段（不含 id/name）。 */
   defaults(): Partial<TtsAccountConfig>;
   listVoices(account: TtsAccountConfig, http?: HttpFn): Promise<string[]>;
+  /** 带显示名的音色列表（支持动态发现 label 的供应商实现此方法；缺省时回退 listVoices + voiceLabels）。 */
+  listVoiceOptions?(account: TtsAccountConfig, http?: HttpFn): Promise<VoiceOption[]>;
+  /** 清除该供应商的音色发现内存缓存（账号变更或测试连接时调用）。 */
+  clearVoiceCache?(accountId?: string): void;
   checkHealth?(account: TtsAccountConfig, http?: HttpFn): Promise<HealthResult>;
   synthesize(
     account: TtsAccountConfig,

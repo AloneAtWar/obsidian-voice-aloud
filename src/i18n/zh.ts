@@ -115,6 +115,7 @@ export const zh: Record<string, string> = {
   'settings.skip-back-desc': '「回退」按钮/命令回退的秒数（1–60）',
   'settings.skip-back-value': '当前 {n} 秒',
   'settings.default-voice': '默认音色',
+  'settings.voice-auto': '自动发现',
   'settings.accounts': '语音服务账号',
   'settings.accounts-desc':
     '添加并配置 TTS 供应商实例（OpenAI 兼容端点、Qwen3-TTS、MiMo、Azure 等）。账号与音色在播放器面板上按次选择，不做全局绑定。',
@@ -178,7 +179,11 @@ export const zh: Record<string, string> = {
   'account.model-optional': '模型（可选）',
   'account.voice': '音色',
   'account.voice-default-optional': '默认音色（可选）',
-  'account.voice-default-desc': '该类端点无法自动发现音色；此处填写后作为默认值，面板上仍可切换',
+  'account.voice-default-desc': '未在面板手动切换时使用的默认音色；留空时默认取列表第一项',
+  'account.custom-voices-optional': '自定义音色列表（可选）',
+  'account.custom-voices-desc':
+    '每行一个或用逗号分隔，支持「id」或「id: 显示名」写法；将与自动发现的音色合并显示在播放面板',
+  'account.custom-voices-placeholder': 'alloy\nJunhao: 标准男声\nSerena: 温柔女声',
   'account.language': '语言',
   'account.style': '风格指令（可选）',
   'account.style-desc': '如「温柔」「东北话」等，随请求发送，不会被读出',
@@ -188,6 +193,7 @@ export const zh: Record<string, string> = {
   'account.local-tts-desc': '标记后该账号与所有本地 TTS 账号共享设置中的「本地 TTS 总并发」上限',
   'account.test': '测试连接',
   'account.test-ok': '连接成功',
+  'account.test-ok-voices': '连接成功（自动发现 {n} 个音色）',
   'account.test-fail': '连接失败',
   'account.save': '保存',
   'account.cancel': '取消',

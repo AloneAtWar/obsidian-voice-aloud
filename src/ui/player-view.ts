@@ -101,6 +101,7 @@ export class PlayerPanelView extends ItemView {
   private lastCacheSig: string | null = null;
 
   private isScrubbing = false;
+  private optionsGen = 0;
   private unsubState: (() => void) | null = null;
   private unsubCurrent: (() => void) | null = null;
 
@@ -520,6 +521,7 @@ export class PlayerPanelView extends ItemView {
 
   /** 重建账号/音色下拉（音色列表来自供应商，异步加载）。 */
   private async renderOptions(): Promise<void> {
+    const gen = ++this.optionsGen;
     const accounts = this.host.accountOptions();
     const currentId = this.host.currentAccountId();
     this.accountSelect.empty();
@@ -529,7 +531,8 @@ export class PlayerPanelView extends ItemView {
     this.accountSelect.value = currentId ?? '';
 
     const voices = await this.host.voicesForCurrentAccount();
-    const currentVoice = this.host.currentVoice();
+    if (gen !== this.optionsGen) return;
+    let currentVoice = this.host.currentVoice();
     // 先清空：音色列表为空时也要丢掉上一份显示名，否则缓存行会用旧名字排序
     this.voiceLabels.clear();
     if (voices.length) {
@@ -540,7 +543,12 @@ export class PlayerPanelView extends ItemView {
         this.voiceSelect.createEl('option', { value: v.id, text: v.label });
         this.voiceLabels.set(v.id, v.label);
       }
-      if (currentVoice && !this.voiceLabels.has(currentVoice)) {
+      if (!currentVoice) {
+        // 未设置默认音色且尚未手动选择 → 默认选中第一项并同步
+        currentVoice = voices[0].id;
+        await this.host.setCurrentVoice(currentVoice);
+        if (gen !== this.optionsGen) return;
+      } else if (!this.voiceLabels.has(currentVoice)) {
         // 当前音色不在清单里（用户改过配置文件）→ 仍保留，避免下拉显示空白
         this.voiceSelect.createEl('option', { value: currentVoice, text: currentVoice });
         this.voiceLabels.set(currentVoice, currentVoice);
@@ -549,8 +557,9 @@ export class PlayerPanelView extends ItemView {
     } else {
       this.voiceRowEl.hide();
     }
-    // 显示名刚变化（首次异步加载完成 / 清单重载 / 换账号）：缓存行按名称排序，
+    // 显示名刚变化（首次异步加载完成 / 清单重载 / 换账号）：同步副标题与缓存行排序，
     // 必须作废指纹并在展开状态下重绘，否则会残留「按 ID 排」的旧顺序
+    this.onState();
     this.lastCacheSig = null;
     if (this.cacheSectionEl?.open) void this.renderNoteCache();
   }

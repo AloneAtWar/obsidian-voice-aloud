@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { audioCacheKey, canonicalExtra } from '../src/core/cache/key';
+import { audioCacheKey, canonicalExtra, canonicalSynthesisExtra } from '../src/core/cache/key';
+import { SynthService } from '../src/core/synth-service';
+import type { AudioStorage } from '../src/core/cache/storage';
+import type { TtsAccountConfig } from '../src/core/providers/types';
 
 const base = {
   accountId: 'acct-1',
@@ -49,6 +52,31 @@ describe('audioCacheKey', () => {
     expect(canonicalExtra({})).toBeUndefined();
     expect(canonicalExtra({ b: '2', a: '1' })).toBe('a=1&b=2');
     expect(canonicalExtra({ a: '1', b: '2' })).toBe('a=1&b=2');
+  });
+
+  it('canonicalSynthesisExtra 忽略非合成元数据 voices，避免编辑自定义音色列表作废已有缓存', async () => {
+    expect(canonicalSynthesisExtra(undefined)).toBeUndefined();
+    expect(canonicalSynthesisExtra({ voices: 'alloy\nnova' })).toBeUndefined();
+    expect(canonicalSynthesisExtra({ voices: 'alloy', style: '温柔' })).toBe('style=温柔');
+
+    const synth = new SynthService({} as AudioStorage);
+    const accBase: TtsAccountConfig = {
+      id: 'oa-1',
+      name: 'Local',
+      providerId: 'openai-compatible',
+      baseUrl: 'http://127.0.0.1:8880',
+      voice: 'alloy',
+      language: 'Chinese',
+    };
+    const accWithCustom: TtsAccountConfig = {
+      ...accBase,
+      extra: { voices: 'Junhao: 标准男声\nalloy: 默认' },
+    };
+    const k1 = await synth.keyFor(accBase, 'alloy', '你好');
+    const k2 = await synth.keyFor(accWithCustom, 'alloy', '你好');
+    const k3 = await synth.keyFor(accWithCustom, 'Junhao', '你好');
+    expect(k1).toBe(k2);
+    expect(k1).not.toBe(k3);
   });
 
   it('改句子文本 → 键变（缓存失效的核心机制）', async () => {

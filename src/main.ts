@@ -16,7 +16,7 @@ import { PluginPersistence, type PluginDataIO } from './core/persistence';
 import { PointReadMode } from './core/point-read';
 import { PregenQueue } from './core/pregen-queue';
 import { Player } from './core/player';
-import { getProvider } from './core/providers/registry';
+import { PROVIDER_LIST, getProvider } from './core/providers/registry';
 import {
   AZURE_VOICE_CATALOG_FILE,
   displayLabel,
@@ -195,9 +195,14 @@ export default class VoiceAloudPlugin extends Plugin {
         if (account.providerId === 'azure-tts' && this.voiceCatalog) {
           return this.voiceCatalog.map((v): VoiceOption => ({ id: v.id, label: v.label }));
         }
+        // 使用账号原始配置：保留账号的默认音色 account.voice，避免面板切换 voiceByAccount 后把默认音色挤出列表
+        const rawAccount = this.settings.accounts.find((a) => a.id === account.id) ?? account;
         try {
+          if (provider.listVoiceOptions) {
+            return await provider.listVoiceOptions(rawAccount);
+          }
           // 其他供应商（或清单文件缺失）：供应商自带显示名优先，否则按 ID 格式化（带 `语言~` 前缀）
-          const ids = await provider.listVoices(account);
+          const ids = await provider.listVoices(rawAccount);
           return ids.map((id): VoiceOption => ({
             id,
             label: provider.voiceLabels?.[id] ?? displayLabel(id),
@@ -574,6 +579,7 @@ export default class VoiceAloudPlugin extends Plugin {
   }
 
   onAccountsChanged(): void {
+    for (const p of PROVIDER_LIST) p.clearVoiceCache?.();
     this.queue.onAccountsChanged();
   }
 

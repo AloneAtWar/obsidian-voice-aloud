@@ -51,3 +51,18 @@ export function canonicalExtra(extra: Record<string, string> | undefined): strin
   if (!keys.length) return undefined;
   return keys.map((k) => `${k}=${extra[k]}`).join('&');
 }
+
+/** 不影响音频合成结果的 account.extra 键（仅用于 UI 音色清单，改动不应作废音频缓存）。 */
+const NON_SYNTHESIS_EXTRA_KEYS = new Set(['voices']);
+
+/** 仅保留影响音频合成结果的 extra 参数，供音频缓存键计算。 */
+export function canonicalSynthesisExtra(
+  extra: Record<string, string> | undefined,
+): string | undefined {
+  if (!extra) return undefined;
+  const filtered: Record<string, string> = {};
+  for (const [k, v] of Object.entries(extra)) {
+    if (!NON_SYNTHESIS_EXTRA_KEYS.has(k)) filtered[k] = v;
+  }
+  return canonicalExtra(filtered);
+}

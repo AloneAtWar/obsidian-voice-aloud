@@ -153,8 +153,7 @@ export class AccountModal extends Modal {
       );
     }
 
-    // 音色只在账号里保留「无发现端点」供应商的默认值（面板上按次切换）；
-    // Qwen3/MiMo 等有音色来源的供应商使用默认音色，不在账号里配置
+    // OpenAI 兼容端点：支持自动发现音色 + 账号级自定义多音色 + 可选默认音色
     if (provider?.id === 'openai-compatible') {
       new Setting(body)
         .setName(t('account.voice-default-optional'))
@@ -167,6 +166,22 @@ export class AccountModal extends Modal {
               this.account.voice = v.trim();
             }),
         );
+
+      new Setting(body)
+        .setName(t('account.custom-voices-optional'))
+        .setDesc(t('account.custom-voices-desc'))
+        .addTextArea((ta) => {
+          ta.inputEl.addClass('va-account-voices-input');
+          ta.inputEl.rows = 4;
+          ta.setPlaceholder(t('account.custom-voices-placeholder'))
+            .setValue(this.account.extra?.['voices'] ?? '')
+            .onChange((v) => {
+              const nextExtra = { ...(this.account.extra ?? {}) };
+              if (v.trim()) nextExtra['voices'] = v;
+              else delete nextExtra['voices'];
+              this.account.extra = Object.keys(nextExtra).length ? nextExtra : undefined;
+            });
+        });
     }
 
     // DeepSeek 按文本识别语种，没有语种参数。语言只进缓存键，露出来会让同一句再合成一次。
@@ -228,7 +243,15 @@ export class AccountModal extends Modal {
         b.setDisabled(true);
         const r = await provider.checkHealth(this.account);
         b.setDisabled(false);
-        new Notice(r.ok ? t('account.test-ok') : `${t('account.test-fail')}：${r.message ?? ''}`);
+        if (r.ok) {
+          const msg =
+            typeof r.discoveredVoices === 'number' && r.discoveredVoices > 0
+              ? t('account.test-ok-voices', { n: r.discoveredVoices })
+              : t('account.test-ok');
+          new Notice(msg);
+        } else {
+          new Notice(`${t('account.test-fail')}：${r.message ?? ''}`);
+        }
       }),
     );
 
