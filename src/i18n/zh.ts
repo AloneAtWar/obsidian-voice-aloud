@@ -199,6 +199,35 @@ export const zh: Record<string, string> = {
   'account.cancel': '取消',
   'account.name-required': '请填写账号名称',
 
+  // ===== MiMo 克隆音色 =====
+  'account.clone-voices': '克隆音色',
+  'account.clone-voices-desc':
+    '上传一段 mp3/wav 人声作为参考音频，即可用这个声音朗读。导入时自动转为单声道 24 kHz WAV 并裁剪到约 10 秒；之后每句合成都随请求携带参考音频（约 640 KB/句）。',
+  'account.clone-add': '上传参考音频',
+  'account.clone-replace': '替换音频',
+  'account.clone-delete': '删除',
+  'account.clone-meta': '{sec} 秒 · {size}',
+  'account.clone-builtin-hint':
+    '小米官方的 4 段音色设计示例也已作为克隆音色列入音色列表，选用即用；首次使用时自动从小米 CDN 下载参考音频并缓存。',
+  'account.clone-imported': '参考音频已导入：{sec} 秒，{size}',
+  'account.clone-import-failed': '参考音频导入失败',
+  'mimo.clone.label-builtin': '克隆 · 官方示例 · {name}',
+  'mimo.clone.label-user': '克隆 · {name}',
+  'mimo.clone.builtin-documentary': '纪录片旁白（中文）',
+  'mimo.clone.builtin-elderly': '年迈老先生（中文）',
+  'mimo.clone.builtin-russian-accent': '浓重俄式口音（英文）',
+  'mimo.clone.builtin-closeup': 'ASMR 近距离女声（英文）',
+  'mimo.clone.voice-missing': '克隆音色已删除，请在账号设置里重新选择音色',
+  'mimo.clone.reference-missing': '克隆音色的参考音频已丢失，请在账号设置里重新上传',
+  'mimo.clone.download-http': '官方示例音频下载失败（HTTP {status}），请检查网络后重试',
+  'mimo.clone.download-failed': '官方示例音频下载失败，请检查网络后重试',
+  'mimo.clone.decode-unsupported': '当前环境不支持音频解码，无法处理参考音频',
+  'mimo.clone.decode-failed': '无法解码该音频，请换一个 mp3/wav 文件',
+  'mimo.clone.too-short': '参考音频太短（不足 {min} 秒），请提供几秒清晰的人声',
+  'mimo.clone.silent': '参考音频几乎是静音，请换一段清晰的人声',
+  'mimo.clone.file-too-large': '文件过大（超过 {mb} MB），请裁剪后重试',
+  'mimo.clone.unsupported-file': '仅支持 mp3 / wav 格式的参考音频',
+
   // ===== 通用 =====
   'common.language.chinese': '中文',
   'common.language.english': '英语',

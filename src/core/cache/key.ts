@@ -15,15 +15,20 @@ export interface AudioKeyFields {
    * 仅在该供应商声明变更时追加进键，未声明的供应商键值保持不变（不会整体失效）。
    */
   synthesisRevision?: string;
+  /**
+   * 克隆音色的参考音频内容哈希（仅克隆音色有值）：替换参考音频 → 键变 → 该音色旧缓存自动失效。
+   * 与 region / synthesisRevision 一样只在有值时追加。
+   */
+  voiceReference?: string;
   text: string;
 }
 
 /**
- * 音频缓存键 = hash(账号+供应商+模型+音色+语言+额外参数+句子文本[+区域][+请求体版本])。
+ * 音频缓存键 = hash(账号+供应商+模型+音色+语言+额外参数+句子文本[+区域][+请求体版本][+音色参考哈希])。
  * 换任一维度 → 键变 → 自动重新合成；语速不参与（播放端变速，不影响音频内容）。
  *
- * 字段序列的前 8 项与 1.0.3 逐字节一致，region / synthesisRevision 只在有值时
- * **追加**为带前缀的独立字段：没有这两个维度的供应商（OpenAI / Qwen / MiMo）
+ * 字段序列的前 8 项与 1.0.3 逐字节一致，region / synthesisRevision / voiceReference 只在有值时
+ * **追加**为带前缀的独立字段：没有这些维度的供应商（OpenAI / Qwen / MiMo 预置音色）
  * 升级后缓存键不变，旧音频与离线预生成内容继续命中；否则无条件插入空字段会多出
  * 一个 NUL 分隔符，等于把所有人的既有缓存一次性作废。
  */
@@ -41,6 +46,7 @@ export async function audioCacheKey(f: AudioKeyFields): Promise<string> {
   // 带 key= 前缀，避免与相邻字段的取值产生拼接歧义
   if (f.region) parts.push(`region=${f.region}`);
   if (f.synthesisRevision) parts.push(`rev=${f.synthesisRevision}`);
+  if (f.voiceReference) parts.push(`ref=${f.voiceReference}`);
   return sha256Hex(parts.join('\u0000'));
 }
 

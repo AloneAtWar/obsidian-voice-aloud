@@ -36,16 +36,22 @@ export class SynthService implements Synthesizer {
   constructor(private storage: AudioStorage) {}
 
   async keyFor(account: TtsAccountConfig, voice: string, text: string): Promise<string> {
+    const provider = getProvider(account.providerId);
+    const effectiveVoice = voice || account.voice;
     return audioCacheKey({
       accountId: account.id,
       providerId: account.providerId,
       model: account.model,
-      voice: voice || account.voice,
+      voice: effectiveVoice,
       language: account.language,
       region: account.region,
       extra: canonicalSynthesisExtra(account.extra),
       // 供应商请求体形态版本（Azure 的 SSML 语言域）：变更后旧缓存自动失效
-      synthesisRevision: getProvider(account.providerId)?.cacheRevision,
+      synthesisRevision: provider?.cacheRevision,
+      // 克隆音色：参考音频内容哈希进键，替换音频后旧缓存自动失效
+      voiceReference: provider?.voiceReference
+        ? await provider.voiceReference(account, effectiveVoice)
+        : undefined,
       text,
     });
   }

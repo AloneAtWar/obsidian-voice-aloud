@@ -2,6 +2,8 @@ import { App, ButtonComponent, PluginSettingTab, Setting } from 'obsidian';
 import { Notice } from 'obsidian';
 import type { AudioStorage, CacheOwner, CacheStats, NoteCacheInfo } from '../core/cache/storage';
 import { getProvider } from '../core/providers/registry';
+import { MIMO_CLONE_PREFIX, pruneMimoReferences } from '../core/providers/mimo-clone';
+import { mimoVoiceIds } from '../core/providers/mimo';
 import { parseCustomVoices } from '../core/providers/openai-compatible';
 import { AccountModal } from './account-modal';
 import { formatBytes } from '../util/format';
@@ -149,14 +151,29 @@ export class VoiceAloudSettingTab extends PluginSettingTab {
         )
         .addButton((b: ButtonComponent) =>
           b.setButtonText(t('settings.edit')).onClick(() => {
-            new AccountModal(this.app, acc, async (saved) => {
-              const idx = this.host.settings.accounts.findIndex((a) => a.id === saved.id);
-              if (idx >= 0) this.host.settings.accounts[idx] = saved;
-              await this.host.saveSettings();
-              this.host.onAccountsChanged();
-              this.host.refreshPlayerViews();
-              this.display();
-            }).open();
+            new AccountModal(
+              this.app,
+              acc,
+              async (saved) => {
+                const idx = this.host.settings.accounts.findIndex((a) => a.id === saved.id);
+                if (idx >= 0) this.host.settings.accounts[idx] = saved;
+                // 删掉了面板正选中的克隆音色 → 回退到账号默认音色，免得面板留着一个必然合成失败的选项
+                const selected = this.host.settings.voiceByAccount[saved.id];
+                if (
+                  selected?.startsWith(MIMO_CLONE_PREFIX) &&
+                  saved.providerId === 'mimo' &&
+                  !mimoVoiceIds(saved).includes(selected)
+                ) {
+                  delete this.host.settings.voiceByAccount[saved.id];
+                }
+                await this.host.saveSettings();
+                this.host.onAccountsChanged();
+                this.host.refreshPlayerViews();
+                this.display();
+              },
+              // 弹窗关闭时账号已更新：按全量账号回收不再被引用的参考音频
+              (hashes) => void pruneMimoReferences(hashes, this.host.settings.accounts),
+            ).open();
           }),
         )
         .addButton((b: ButtonComponent) =>
@@ -170,6 +187,11 @@ export class VoiceAloudSettingTab extends PluginSettingTab {
             }
             delete this.host.settings.voiceByAccount[acc.id];
             await this.host.saveSettings();
+            // 该账号上传的参考音频：没有被别的账号共用的一并回收
+            void pruneMimoReferences(
+              (acc.cloneVoices ?? []).map((v) => v.hash),
+              this.host.settings.accounts,
+            );
             this.host.onAccountsChanged();
             this.host.refreshPlayerViews();
             this.display();
@@ -182,13 +204,18 @@ export class VoiceAloudSettingTab extends PluginSettingTab {
         .setCta()
         .setButtonText(t('settings.add-account'))
         .onClick(() => {
-          new AccountModal(this.app, null, async (saved) => {
-            this.host.settings.accounts.push(saved);
-            await this.host.saveSettings();
-            this.host.onAccountsChanged();
-            this.host.refreshPlayerViews();
-            this.display();
-          }).open();
+          new AccountModal(
+            this.app,
+            null,
+            async (saved) => {
+              this.host.settings.accounts.push(saved);
+              await this.host.saveSettings();
+              this.host.onAccountsChanged();
+              this.host.refreshPlayerViews();
+              this.display();
+            },
+            (hashes) => void pruneMimoReferences(hashes, this.host.settings.accounts),
+          ).open();
         }),
     );
   }

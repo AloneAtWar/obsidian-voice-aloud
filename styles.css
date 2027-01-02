@@ -616,6 +616,12 @@
   font-size: var(--font-smaller);
 }
 
+/* 账号弹窗：克隆音色名称输入框（与「替换音频 / 删除」两个按钮同排，限宽避免挤压按钮） */
+.va-account-clone-name {
+  width: 160px;
+  min-width: 0;
+}
+
 .va-setting-hint {
   padding: 4px 0 8px;
   font-size: var(--font-smaller);
