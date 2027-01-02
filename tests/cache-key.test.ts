@@ -106,6 +106,18 @@ describe('audioCacheKey', () => {
     expect(await audioCacheKey({ ...base, region: '' })).toBe(await audioCacheKey(base));
   });
 
+  it('克隆音色参考哈希：有值时键变，无值时不影响（非克隆音色的键逐字节不变）', async () => {
+    const v1 = await audioCacheKey({ ...base, voiceReference: 'ref-a' });
+    expect(v1).not.toBe(await audioCacheKey({ ...base, voiceReference: 'ref-b' }));
+    expect(v1).not.toBe(await audioCacheKey(base));
+    expect(await audioCacheKey({ ...base, voiceReference: undefined })).toBe(await audioCacheKey(base));
+    expect(await audioCacheKey({ ...base, voiceReference: '' })).toBe(await audioCacheKey(base));
+    // 与其他可选维度可叠加
+    expect(
+      await audioCacheKey({ ...base, region: 'eastus', synthesisRevision: 'v2', voiceReference: 'ref-a' }),
+    ).not.toBe(v1);
+  });
+
   // 回归：1.0.3 的字段序列（无 region / 无版本）必须逐字节复现，
   // 否则 OpenAI / Qwen / MiMo 的既有缓存与离线预生成内容会在升级后全部失效。
   it('1.0.3 兼容：固定旧键不随新增字段漂移', async () => {

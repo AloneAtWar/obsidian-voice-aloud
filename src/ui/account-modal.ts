@@ -6,18 +6,27 @@ import {
   outputFormatFor,
   type AzureOutputFormat,
 } from '../core/providers/azure';
+import { importMimoReference } from '../core/providers/mimo-clone';
 import { newAccount } from '../core/accounts';
+import { formatBytes } from '../util/format';
+import { randomId } from '../util/hash';
 import { t } from '../i18n';
 
-/** 账号新建/编辑弹窗：供应商选择 + 供应商相关字段 + 测试连接（音色在播放器面板上按次选择）。 */
+/**
+ * 账号新建/编辑弹窗：供应商选择 + 供应商相关字段 + 测试连接（音色在播放器面板上按次选择）。
+ * onPendingReferences：MiMo 克隆音色编辑过程中新建/替换/删除的参考音频哈希，弹窗关闭时
+ * 交给宿主按保存后的全量账号回收（保存 → 仍在用的保留；取消 → 全部回收）。
+ */
 export class AccountModal extends Modal {
   private account: TtsAccountConfig;
   private readonly isEditing: boolean;
+  private pendingReferenceHashes = new Set<string>();
 
   constructor(
     app: App,
     account: TtsAccountConfig | null,
     private onSave: (account: TtsAccountConfig) => void,
+    private onPendingReferences?: (hashes: string[]) => void,
   ) {
     super(app);
     this.isEditing = account !== null;
@@ -25,6 +34,12 @@ export class AccountModal extends Modal {
     this.account = account
       ? (JSON.parse(JSON.stringify(account)) as TtsAccountConfig)
       : newAccount(PROVIDER_LIST[0].id);
+  }
+
+  override onClose(): void {
+    if (this.pendingReferenceHashes.size) {
+      this.onPendingReferences?.([...this.pendingReferenceHashes]);
+    }
   }
 
   override async onOpen(): Promise<void> {
@@ -235,6 +250,8 @@ export class AccountModal extends Modal {
             this.account.extra = { ...(this.account.extra ?? {}), style: v };
           }),
         );
+
+      this.renderMimoCloneVoices(body);
     }
 
     new Setting(body).addButton((b: ButtonComponent) =>
@@ -265,6 +282,14 @@ export class AccountModal extends Modal {
               new Notice(t('account.name-required'));
               return;
             }
+            // 克隆音色：名字去空白（留空回退显示 ID），删光了就不留空数组进 data.json
+            if (this.account.cloneVoices) {
+              this.account.cloneVoices = this.account.cloneVoices.map((v) => ({
+                ...v,
+                name: v.name.trim() || v.id,
+              }));
+              if (!this.account.cloneVoices.length) delete this.account.cloneVoices;
+            }
             this.onSave(this.account);
             this.close();
           }),
@@ -272,5 +297,105 @@ export class AccountModal extends Modal {
       .addButton((b: ButtonComponent) =>
         b.setButtonText(t('account.cancel')).onClick(() => this.close()),
       );
+  }
+
+  /**
+   * MiMo 克隆音色：上传 mp3/wav 作为参考音频，每条一个可改名的音色。
+   * 音频在选中文件时即解码处理并写入 IndexedDB（按内容哈希寻址，保存前不影响已生效的账号）；
+   * 本次新建 / 替换 / 删除涉及的哈希记入 pendingReferenceHashes，弹窗关闭时由宿主回收。
+   * 内置的官方示例克隆音色无需配置，已在音色列表里。
+   */
+  private renderMimoCloneVoices(body: HTMLElement): void {
+    new Setting(body).setName(t('account.clone-voices')).setHeading();
+    body.createDiv({ cls: 'va-setting-hint', text: t('account.clone-voices-desc') });
+
+    for (const voice of this.account.cloneVoices ?? []) {
+      new Setting(body)
+        .setDesc(
+          t('account.clone-meta', {
+            sec: (voice.durationSec ?? 0).toFixed(1),
+            size: formatBytes(voice.bytes ?? 0),
+          }),
+        )
+        .addText((txt) => {
+          txt.inputEl.addClass('va-account-clone-name');
+          txt.setValue(voice.name).onChange((v) => {
+            voice.name = v;
+          });
+        })
+        .addButton((b) =>
+          b.setButtonText(t('account.clone-replace')).onClick(() =>
+            this.pickReferenceFile((file) => void this.importCloneVoice(voice.id, file)),
+          ),
+        )
+        .addButton((b) =>
+          b.setButtonText(t('account.clone-delete')).onClick(() => {
+            this.pendingReferenceHashes.add(voice.hash);
+            this.account.cloneVoices = (this.account.cloneVoices ?? []).filter(
+              (v) => v.id !== voice.id,
+            );
+            this.renderForm();
+          }),
+        );
+    }
+
+    new Setting(body).addButton((b) =>
+      b
+        .setButtonText(t('account.clone-add'))
+        .setCta()
+        .onClick(() =>
+          this.pickReferenceFile((file) => void this.importCloneVoice(null, file)),
+        ),
+    );
+    body.createDiv({ cls: 'va-setting-hint', text: t('account.clone-builtin-hint') });
+  }
+
+  /** 弹出系统文件选择框（不挂到 DOM，取消选择也无需清理）。 */
+  private pickReferenceFile(onPicked: (file: File) => void): void {
+    const input = createEl('input', {
+      type: 'file',
+      attr: { accept: '.mp3,.wav,audio/mpeg,audio/wav' },
+    });
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      if (file) onPicked(file);
+    });
+    input.click();
+  }
+
+  /** 导入参考音频并写进工作副本：existingId 为空是新增，否则替换该音色的音频（名字不变）。 */
+  private async importCloneVoice(existingId: string | null, file: File): Promise<void> {
+    try {
+      const record = await importMimoReference({
+        name: file.name,
+        bytes: await file.arrayBuffer(),
+      });
+      const audio = {
+        hash: record.hash,
+        durationSec: record.durationSec,
+        bytes: record.bytes,
+      };
+      const list = [...(this.account.cloneVoices ?? [])];
+      const idx = existingId ? list.findIndex((v) => v.id === existingId) : -1;
+      if (idx >= 0) {
+        this.pendingReferenceHashes.add(list[idx].hash);
+        list[idx] = { ...list[idx], ...audio };
+      } else {
+        list.push({ id: randomId('clone'), name: file.name.replace(/\.[^.]+$/, ''), ...audio });
+      }
+      this.pendingReferenceHashes.add(record.hash);
+      this.account.cloneVoices = list;
+      new Notice(
+        t('account.clone-imported', {
+          sec: record.durationSec.toFixed(1),
+          size: formatBytes(record.bytes),
+        }),
+      );
+      this.renderForm();
+    } catch (e) {
+      new Notice(
+        `${t('account.clone-import-failed')}：${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
   }
 }

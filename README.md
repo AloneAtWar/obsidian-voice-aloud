@@ -17,7 +17,7 @@
 
 ### 缓存与预生成
 
-- **句子级哈希缓存**（IndexedDB）：缓存键包含账号 / 供应商 / 模型 / 音色 / 语言 / 句子文本（Azure 另含区域与请求体版本）——改一句只重合成那一句；没有这些维度的供应商键值与旧版本一致，升级不会让既有缓存失效
+- **句子级哈希缓存**（IndexedDB）：缓存键包含账号 / 供应商 / 模型 / 音色 / 语言 / 句子文本（Azure 另含区域与请求体版本，MiMo 克隆音色另含参考音频内容哈希——替换参考音频后该音色的旧缓存自动失效）——改一句只重合成那一句；没有这些维度的供应商键值与旧版本一致，升级不会让既有缓存失效
 - **按音色清理**：设置页可按笔记查看与清理；播放面板底部展开「当前文件缓存」后可勾选特定音色清理，换音色时保留其余音色的音频
 - **预生成队列**：跨笔记后台批量合成——右键文件/文件夹或命令入队，独立队列页查看总进度与每篇进度，支持启停 / 暂停 / 取消 / 置顶 / 重试失败句。队列持久化，重启后自动继续；按账号设并发上限，本地 TTS 账号共享全局总并发；播放时队列「让路」（即时合成优先，命中缓存则零影响）
 
@@ -30,9 +30,11 @@
 | OpenAI 兼容     | `POST /v1/audio/speech`                        | 支持自托管服务                                                           |
 | Qwen3-TTS       | `/v1/audio/speech` + `/api/voices` + `/health` | 音色发现、健康检查、语言参数                                             |
 | Azure TTS       | SSML + `voices/list`                           | 服务区域配置、中英混排语言域（多语言 / HD 音色）、三档输出码率、音色清单 |
-| Xiaomi MiMo     | chat-completions 形态                          | 支持风格指令                                                             |
+| Xiaomi MiMo     | chat-completions 形态                          | 支持风格指令；克隆音色：上传参考音频或选用内置官方示例                 |
 | DeepSeek TTS    | `POST /v1/tools/tts`                           | 海星 / 暗潮，返回 WAV；语种按文本识别                                    |
 | 系统 Web Speech | —                                              | 内置离线保底，无需配置                                                   |
+
+**MiMo 克隆音色**：在 MiMo 账号设置里上传一段 mp3/wav 人声并起个名字（导入时自动转为单声道 24 kHz WAV 并裁剪到约 10 秒），或直接选用 4 个内置的小米官方示例克隆音色（首次使用时自动从小米 CDN 下载参考音频并缓存）。它们与预置音色出现在同一个音色列表里，选中即用，风格指令同样生效。每句合成都随请求携带参考音频（约 640 KB/句）。
 
 ## 安装
 
@@ -149,7 +151,7 @@ Voice Aloud is a text-to-speech plugin that reads your Obsidian notes aloud sent
 - **Player panel** — play/pause/stop, previous/next sentence, configurable seek-back, 11 speed steps (0.75x–3x), current-sentence display, one-click enqueue for pregeneration, and toggles for reading code blocks and tables.
 - **Sentence-level cache** (IndexedDB) — keys cover account, provider, model, voice, language and text, so an edited sentence alone is re-synthesized. The player panel exposes a collapsible per-note cache view with per-voice checkboxes, so switching voices only discards the old voice's audio.
 - **Pregeneration queue** — batch-synthesize notes in the background: enqueue via file/folder context menu or command, watch overall and per-note progress in a dedicated view, with start/pause/cancel/reorder/retry controls. The queue persists across restarts and resumes automatically; per-account concurrency caps plus a shared global cap for local-TTS accounts; playback always takes priority over queue work.
-- **Multiple providers** — OpenAI-compatible endpoints (including self-hosted), a dedicated Qwen3-TTS adapter, Azure TTS (SSML with mixed-language `<lang>` spans for multilingual and HD voices, selectable output bitrate, editable voice catalog), Xiaomi MiMo TTS, DeepSeek TTS (stella / tide, WAV), and the built-in system voice as an offline fallback.
+- **Multiple providers** — OpenAI-compatible endpoints (including self-hosted), a dedicated Qwen3-TTS adapter, Azure TTS (SSML with mixed-language `<lang>` spans for multilingual and HD voices, selectable output bitrate, editable voice catalog), Xiaomi MiMo TTS (preset voices, style prompts, and voice cloning from an uploaded mp3/wav reference or built-in official samples), DeepSeek TTS (stella / tide, WAV), and the built-in system voice as an offline fallback.
 
 Install directly from **Obsidian Community Plugins** (search `Voice Aloud` or visit the [community listing](https://community.obsidian.md/plugins/voice-aloud)). For manual or pre-release installs, download `main.js`, `manifest.json` and `styles.css` from [Releases](../../releases) into `.obsidian/plugins/voice-aloud/`, or add this repository to [BRAT](https://github.com/TfTHacker/obsidian42-brat).
 

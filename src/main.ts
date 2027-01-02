@@ -17,6 +17,7 @@ import { PointReadMode } from './core/point-read';
 import { PregenQueue } from './core/pregen-queue';
 import { Player } from './core/player';
 import { PROVIDER_LIST, getProvider } from './core/providers/registry';
+import { configureMimoReferenceStore } from './core/providers/mimo-clone';
 import {
   AZURE_VOICE_CATALOG_FILE,
   displayLabel,
@@ -59,6 +60,8 @@ export default class VoiceAloudPlugin extends Plugin {
   private persistQueueDebounced = debounce(() => void this.flushQueue(), 800, true);
 
   override async onload(): Promise<void> {
+    // MiMo 克隆音色的参考音频存放在 IndexedDB meta 表：须在队列恢复 / 任何合成之前就绪
+    configureMimoReferenceStore(this.metaStore);
     const dir = this.manifest.dir?.replace(/\/+$/, '');
     const dataPath = dir ? `${dir}/data.json` : null;
     const adapter = this.app.vault.adapter;
@@ -871,6 +874,7 @@ export default class VoiceAloudPlugin extends Plugin {
     this.player.dispose();
     this.pointRead.exit();
     this.storage.close();
+    configureMimoReferenceStore(null);
     // 卸载时移除面板叶子：否则插件重载后残留旧视图实例（闭包指向旧 settings），
     // 面板上的账号/音色切换会写进旧对象、播放器读不到
     this.app.workspace.getLeavesOfType(VIEW_TYPE_VOICE_ALOUD).forEach((l) => l.detach());
