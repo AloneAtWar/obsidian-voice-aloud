@@ -328,8 +328,10 @@ export const webAudioDecoder: AudioDecoder = async (data) => {
     ctx = closable;
   }
   try {
+    // decodeAudioData 会把传入的缓冲区置为 detached（之后调用方再碰它会抛错）：
+    // 交出一份拷贝，不让这个副作用泄漏给调用方
     const buffer = await new Promise<AudioBuffer>((resolve, reject) =>
-      ctx.decodeAudioData(data, resolve, reject),
+      ctx.decodeAudioData(data.slice(0), resolve, reject),
     );
     if (!buffer) throw new Error('decodeAudioData returned no buffer');
     const channels: Float32Array[] = [];

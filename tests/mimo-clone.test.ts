@@ -13,6 +13,7 @@ import {
   importMimoReference,
   pruneMimoReferences,
   resolveMimoVoiceSource,
+  webAudioDecoder,
   type AudioDecoder,
   type ReferenceRecord,
 } from '../src/core/providers/mimo-clone';
@@ -114,6 +115,7 @@ beforeEach(() => {
 afterEach(() => {
   configureMimoReferenceStore(null);
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('mimo-clone / 内置官方示例定义', () => {
@@ -544,5 +546,79 @@ describe('mimo-clone / 删除与回收', () => {
     expect(store.map.has(USER_KEY(b.hash))).toBe(false);
     expect(store.map.has(BUILTIN_KEY('clone-builtin-x'))).toBe(true);
     expect([...store.map.keys()].filter((k) => k === USER_KEY(a.hash))).toHaveLength(1);
+  });
+});
+
+describe('mimo-clone / webAudioDecoder（Web Audio 适配）', () => {
+  const fakeBuffer = (rate: number) => ({
+    sampleRate: rate,
+    numberOfChannels: 1,
+    getChannelData: () => new Float32Array(24000),
+  });
+
+  it('用 24 kHz OfflineAudioContext 解码，且不接管调用方的缓冲区', async () => {
+    const input = new ArrayBuffer(64);
+    const seen: Array<{ isInput: boolean; bytes: number; contextRate: number }> = [];
+    class FakeOfflineContext {
+      constructor(
+        _channels: number,
+        _length: number,
+        public sampleRate: number,
+      ) {}
+      decodeAudioData(data: ArrayBuffer, ok: (b: unknown) => void): void {
+        seen.push({
+          isInput: data === input,
+          bytes: data.byteLength,
+          contextRate: this.sampleRate,
+        });
+        // 真实实现会 detach 传入的缓冲区：用 transfer 如实模拟
+        structuredClone(data, { transfer: [data] });
+        ok(fakeBuffer(24000));
+      }
+    }
+    vi.stubGlobal('window', { OfflineAudioContext: FakeOfflineContext });
+
+    const r = await webAudioDecoder(input);
+
+    expect(r.sampleRate).toBe(24000);
+    expect(r.channels[0].length).toBe(24000);
+    // 交给 decodeAudioData 的是拷贝，上下文按 24 kHz 创建
+    expect(seen).toEqual([{ isInput: false, bytes: 64, contextRate: 24000 }]);
+    // 调用方的缓冲区解码后仍然可用
+    expect(input.byteLength).toBe(64);
+  });
+
+  it('没有 OfflineAudioContext 时回落 AudioContext，解码后关闭', async () => {
+    const close = vi.fn(async () => {});
+    class FakeAudioContext {
+      close = close;
+      decodeAudioData(_data: ArrayBuffer, ok: (b: unknown) => void): void {
+        ok(fakeBuffer(48000));
+      }
+    }
+    vi.stubGlobal('window', { AudioContext: FakeAudioContext });
+
+    const r = await webAudioDecoder(new ArrayBuffer(8));
+
+    expect(r.sampleRate).toBe(48000);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('解码失败 / 环境不支持 → 对应文案', async () => {
+    vi.stubGlobal('window', {
+      OfflineAudioContext: class {
+        decodeAudioData(
+          _data: ArrayBuffer,
+          _ok: (b: unknown) => void,
+          fail: (e: unknown) => void,
+        ): void {
+          fail(new Error('bad audio'));
+        }
+      },
+    });
+    await expect(webAudioDecoder(new ArrayBuffer(8))).rejects.toThrow('无法解码');
+
+    vi.stubGlobal('window', {});
+    await expect(webAudioDecoder(new ArrayBuffer(8))).rejects.toThrow('不支持音频解码');
   });
 });
